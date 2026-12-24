@@ -23,7 +23,7 @@
 
 ## 安装方式（Chrome / Edge）
 
-1. 从本仓库 **Releases** 下载 `nano-proportion-tuner-v1.0.0.zip` 并解压（或直接点击 **Code → Download ZIP** 解压）。
+1. 从本仓库 **Releases** 下载最新版本压缩包（如 `nano-proportion-tuner-v1.1.0.zip`）并解压（或直接点击 **Code → Download ZIP** 解压）。
 2. 打开浏览器扩展管理页：
    - Chrome：`chrome://extensions/`
    - Edge：`edge://extensions/`
