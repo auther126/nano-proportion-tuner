@@ -107,3 +107,58 @@ test('buildProportionPrompt combines multi-step operations cleanly', () => {
   assert.match(prompt, /纵向压低约 6%/);
   assert.equal(formatOperationSummary(ops).length, 2);
 });
+
+test('buildProportionPrompt describes unified local transform with stretch + move + rotation', () => {
+  const prompt = buildProportionPrompt(
+    [
+      {
+        type: 'transform',
+        isFullImage: false,
+        regionHint: '左侧局部',
+        deltaX: -40,
+        deltaY: 0,
+        direction: '向左',
+        shiftPercent: 8,
+        deltaXPercent: 20,
+        deltaYPercent: 0,
+        angleDeg: -10,
+        hasGap: true,
+        gapMode: 'magenta',
+      },
+    ],
+    { includeOriginal: true, gapMode: 'magenta' }
+  );
+  assert.match(prompt, /左侧局部/);
+  assert.match(prompt, /横向拉长约 20%/);
+  assert.match(prompt, /向左平移约 8%/);
+  assert.match(prompt, /逆时针旋转约 10°/);
+  assert.match(prompt, /洋红色（#FF00FF）/);
+  assert.match(prompt, /光影过渡/);
+});
+
+test('buildProportionPrompt describes full-image rotation and scaling cleanly', () => {
+  const prompt = buildProportionPrompt(
+    [
+      {
+        type: 'transform',
+        isFullImage: true,
+        regionHint: '整张产品图',
+        deltaX: 0,
+        deltaY: 0,
+        direction: '',
+        shiftPercent: 0,
+        deltaXPercent: 12,
+        deltaYPercent: -6,
+        angleDeg: 4.5,
+        hasGap: false,
+        gapMode: 'magenta',
+      },
+    ],
+    { includeOriginal: true }
+  );
+  assert.match(prompt, /整体横向拉长约 12%/);
+  assert.match(prompt, /纵向压低约 6%/);
+  assert.match(prompt, /顺时针旋转约 4\.5°/);
+  assert.doesNotMatch(prompt, /洋红色/);
+  assert.match(prompt, /圆形轮毂/);
+});

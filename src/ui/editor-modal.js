@@ -1,11 +1,12 @@
 import {
   MIN_SELECTION_SIZE,
+  applyRotatedHandleDrag,
   clamp,
   clampRectToBounds,
-  computeFreeTransformPlan,
-  computeMoveGapPlan,
-  computeStretchPlan,
+  computeUnifiedTransformPlan,
+  isPointInRotatedBox,
   normalizeRect,
+  snapAngle,
   snapDelta,
 } from '../core/geometry.js';
 import {
@@ -14,19 +15,17 @@ import {
   getCanvasRgba,
   imageToCanvas,
   loadImageElement,
-  renderFreeTransformToCanvas,
-  renderMoveGapToCanvas,
-  renderStretchToCanvas,
+  renderUnifiedTransformToCanvas,
 } from '../core/canvas-renderer.js';
 import { buildProportionPrompt } from '../core/prompt-builder.js';
 
 const MAX_HISTORY = 15;
-const HANDLE_RADIUS = 7;
+const HANDLE_RADIUS = 6;
+const ROTATE_STEM_PX = 28;
 
 const MODE_HINTS = {
-  stretch: '拖出矩形框选部位（如车头），再拖动四边手柄拉长或缩短',
-  move_gap: '拖出矩形框选部位，再拖移位置（按住 Shift 锁定水平/垂直轴）',
-  free_transform: '拖动四周 8 个控制点快速调整整图比例（拖角按 Shift 等比）',
+  selection: '拖出选框后可直接：拖框内移动 · 拖 8 点拉伸缩放 · 拖顶部圆柄或角外旋转（Shift 锁轴/15°/等比）',
+  full_image: '整图自由变换：拖 8 点拉长/压低整车 · 拖顶部圆柄或角外旋转姿态（Shift 等比/15°）',
 };
 
 function createEditorMarkup() {
@@ -35,11 +34,10 @@ function createEditorMarkup() {
       <div class="npt-shell">
         <div class="npt-topbar">
           <div class="npt-mode-group" role="tablist">
-            <button class="npt-mode-btn active" data-mode="stretch" type="button">1. 局部拉伸</button>
-            <button class="npt-mode-btn" data-mode="move_gap" type="button">2. 平移补空</button>
-            <button class="npt-mode-btn" data-mode="free_transform" type="button">3. 自由变换</button>
+            <button class="npt-mode-btn active" data-mode="selection" type="button">选区变形</button>
+            <button class="npt-mode-btn" data-mode="full_image" type="button" title="快捷键 Ctrl+A">整图变形</button>
           </div>
-          <div class="npt-status-pill" data-el="status">准备就绪 · 请在画布上框选调整区域</div>
+          <div class="npt-status-pill" data-el="status">请直接拖出选框，同框支持拉伸、移动与旋转</div>
           <div class="npt-top-actions">
             <button class="npt-icon-btn" data-action="undo" type="button" title="撤销 (Ctrl+Z)" disabled>撤销</button>
             <button class="npt-icon-btn" data-action="redo" type="button" title="重做 (Ctrl+Y)" disabled>重做</button>
@@ -51,12 +49,12 @@ function createEditorMarkup() {
 
         <div class="npt-stage" data-el="stage">
           <canvas class="npt-canvas" data-el="canvas"></canvas>
-          <div class="npt-hint-banner" data-el="hint">${MODE_HINTS.stretch}</div>
+          <div class="npt-hint-banner" data-el="hint">${MODE_HINTS.selection}</div>
 
           <div class="npt-draft-bar hidden" data-el="draftBar">
-            <span style="font-size:12px;color:#b8c4d8;">当前调整预览中</span>
-            <button class="npt-mini-btn accent" data-action="commitDraft" type="button">确认并叠加下一步</button>
-            <button class="npt-mini-btn" data-action="discardDraft" type="button">取消本次拖拽</button>
+            <span style="font-size:12px;color:#b8c4d8;">选框变换中（可继续拉伸/移动/旋转）</span>
+            <button class="npt-mini-btn accent" data-action="commitDraft" type="button">应用并框选下一处</button>
+            <button class="npt-mini-btn" data-action="discardDraft" type="button">取消本次</button>
           </div>
 
           <button class="npt-zoom-badge" data-action="fitView" type="button" title="点击复位视图缩放">100%</button>
@@ -90,8 +88,8 @@ function createEditorMarkup() {
                 <span>附带原图参考（推荐）</span>
               </label>
 
-              <div class="npt-seg-group" data-el="gapModeGroup">
-                <span>缝隙标记：</span>
+              <div class="npt-seg-group" data-el="gapModeGroup" title="选区移位或旋转露出断口缝隙时的标记方式">
+                <span>移位/旋转缝隙：</span>
                 <div class="npt-seg-control">
                   <button class="npt-seg-btn active magenta" data-gap-mode="magenta" type="button">洋红标区</button>
                   <button class="npt-seg-btn" data-gap-mode="clean" type="button">纯底留白</button>
@@ -109,6 +107,8 @@ function createEditorMarkup() {
     </div>
   `;
 }
+
+const ROTATE_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-3-6.7L21 8'/%3E%3Cpath d='M21 3v5h-5'/%3E%3C/svg%3E") 11 11, grab`;
 
 export class ProportionEditorModal {
   constructor({ cssText, onSubmit, onClose }) {
@@ -132,16 +132,16 @@ export class ProportionEditorModal {
     this.redoStack = [];
     this.operations = [];
 
-    // Active mode & options
-    this.mode = 'stretch'; // 'stretch' | 'move_gap' | 'free_transform'
+    // Active scope & options
+    this.mode = 'selection'; // 'selection' | 'full_image'
     this.includeOriginal = true;
     this.gapMode = 'magenta';
     this.comparing = false;
 
-    // Draft interaction state
-    this.selection = null; // in baseCanvas coordinates
-    this.draftTargetRect = null; // for stretch or free_transform
-    this.draftDelta = { dx: 0, dy: 0, snappedAxis: null }; // for move_gap
+    // Unified PS transform box state (always in baseCanvas coordinate space!)
+    this.selection = null; // { x, y, w, h } in baseCanvas coords
+    this.transform = null; // { cx, cy, w, h, angleDeg } in baseCanvas coords
+    this.snappedAxis = null; // 'x' | 'y' | null during move
     this.draftPlan = null;
     this.draftPreviewCanvas = null;
     this.hasPendingDraft = false;
@@ -149,12 +149,11 @@ export class ProportionEditorModal {
     // Pointer drag state
     this.dragState = null;
 
-    // Viewport transform
+    // Viewport transform (anchors baseCanvas (0,0) to (viewOffsetX, viewOffsetY))
     this.viewScale = 1;
     this.viewOffsetX = 0;
     this.viewOffsetY = 0;
 
-    // Cached last export for fallback buttons
     this.lastExport = null;
 
     this._onKeyDown = this._onKeyDown.bind(this);
@@ -228,10 +227,10 @@ export class ProportionEditorModal {
     this.redoStack = [];
     this.operations = [];
     this._clearDraft();
-    this._setMode('stretch', false);
+    this._setMode('selection', false);
     this._fitToStage();
     this._updateButtons();
-    this._updateStatus(`已载入原图 ${loaded.width} × ${loaded.height}px`);
+    this._updateStatus(`已载入 ${loaded.width} × ${loaded.height}px · 拖出选框即可拉伸/移动/旋转`);
     this._render();
   }
 
@@ -270,20 +269,18 @@ export class ProportionEditorModal {
     window.addEventListener('keyup', this._onKeyUp, true);
     window.addEventListener('resize', this._onResize);
 
-    // Mode switching
     for (const btn of this.els.modeBtns) {
       btn.addEventListener('click', () => this._setMode(btn.dataset.mode, true));
     }
 
-    // Gap mode toggle
     for (const btn of this.els.gapBtns) {
       btn.addEventListener('click', () => {
         this.gapMode = btn.dataset.gapMode;
         for (const b of this.els.gapBtns) {
           b.classList.toggle('active', b.dataset.gapMode === this.gapMode);
         }
-        if (this.mode === 'move_gap' && this.hasPendingDraft) {
-          this._recomputeMoveDraft();
+        if (this.hasPendingDraft) {
+          this._recomputeTransformDraft();
           this._render();
         }
       });
@@ -293,7 +290,6 @@ export class ProportionEditorModal {
       this.includeOriginal = Boolean(e.target.checked);
     });
 
-    // Action buttons
     this.shadow.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-action]');
       if (!btn) return;
@@ -311,7 +307,6 @@ export class ProportionEditorModal {
       else if (action === 'copyPrompt') this._copyPromptToClipboard();
     });
 
-    // Hold-to-compare button
     const startCompare = () => {
       if (!this.originalCanvas) return;
       this.comparing = true;
@@ -329,14 +324,11 @@ export class ProportionEditorModal {
     this.els.compareBtn.addEventListener('pointerleave', endCompare);
     this.els.compareBtn.addEventListener('pointercancel', endCompare);
 
-    // Local image drop / file picker fallback
     this.els.filePicker.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
       if (file) this._loadLocalFile(file);
     });
-    this.els.stage.addEventListener('dragover', (e) => {
-      e.preventDefault();
-    });
+    this.els.stage.addEventListener('dragover', (e) => e.preventDefault());
     this.els.stage.addEventListener('drop', (e) => {
       e.preventDefault();
       const file = e.dataTransfer?.files?.[0];
@@ -345,7 +337,6 @@ export class ProportionEditorModal {
       }
     });
 
-    // Canvas pointer interactions
     const canvas = this.els.canvas;
     canvas.addEventListener('pointerdown', (e) => this._onPointerDown(e));
     canvas.addEventListener('pointermove', (e) => this._onPointerMove(e));
@@ -388,7 +379,23 @@ export class ProportionEditorModal {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      this.destroy();
+      if (this.hasPendingDraft || (this.mode === 'selection' && this.selection)) {
+        this._discardDraft();
+      } else {
+        this.destroy();
+      }
+      return;
+    }
+    if (e.key === 'Enter' && this.hasPendingDraft) {
+      e.preventDefault();
+      e.stopPropagation();
+      this._commitDraft();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      e.stopPropagation();
+      this._setMode('full_image', true);
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -438,22 +445,42 @@ export class ProportionEditorModal {
   }
 
   _fitToStage() {
-    const active = this._getDisplayCanvas();
-    if (!active) return;
+    if (!this.baseCanvas) return;
     const rect = this.els.stage.getBoundingClientRect();
-    const padX = 80;
-    const padY = 100;
+    const padX = 96;
+    const padY = 120;
     const availW = Math.max(100, rect.width - padX);
     const availH = Math.max(100, rect.height - padY);
-    this.viewScale = Math.min(availW / active.width, availH / active.height, 1.5);
-    this.viewOffsetX = (rect.width - active.width * this.viewScale) / 2;
-    this.viewOffsetY = (rect.height - active.height * this.viewScale) / 2;
+    this.viewScale = Math.min(
+      availW / this.baseCanvas.width,
+      availH / this.baseCanvas.height,
+      1.5
+    );
+    this.viewOffsetX = (rect.width - this.baseCanvas.width * this.viewScale) / 2;
+    this.viewOffsetY = (rect.height - this.baseCanvas.height * this.viewScale) / 2;
     this._updateZoomBadge();
     this._render();
   }
 
   _updateZoomBadge() {
     this.els.zoomBadge.textContent = `${Math.round(this.viewScale * 100)}%`;
+  }
+
+  _initFullImageTransform() {
+    if (!this.baseCanvas) return;
+    this.selection = {
+      x: 0,
+      y: 0,
+      w: this.baseCanvas.width,
+      h: this.baseCanvas.height,
+    };
+    this.transform = {
+      cx: this.baseCanvas.width / 2,
+      cy: this.baseCanvas.height / 2,
+      w: this.baseCanvas.width,
+      h: this.baseCanvas.height,
+      angleDeg: 0,
+    };
   }
 
   _setMode(nextMode, commitExisting = true) {
@@ -468,15 +495,13 @@ export class ProportionEditorModal {
       btn.classList.toggle('active', btn.dataset.mode === nextMode);
     }
     this.els.hint.textContent = MODE_HINTS[nextMode] || '';
-    this.els.gapModeGroup.style.opacity = nextMode === 'move_gap' ? '1' : '0.55';
+    this.els.gapModeGroup.style.opacity = nextMode === 'selection' ? '1' : '0.45';
 
-    if (nextMode === 'free_transform' && this.baseCanvas) {
-      this.draftTargetRect = {
-        x: 0,
-        y: 0,
-        w: this.baseCanvas.width,
-        h: this.baseCanvas.height,
-      };
+    if (nextMode === 'full_image') {
+      this._initFullImageTransform();
+      this._updateStatus('整图变形就绪 · 拖动 8 控制点缩放或顶部旋转柄调姿态');
+    } else {
+      this._updateStatus('请直接拖出选框，同框支持拉伸、移动与旋转');
     }
 
     this._render();
@@ -484,8 +509,8 @@ export class ProportionEditorModal {
 
   _clearDraft() {
     this.selection = null;
-    this.draftTargetRect = null;
-    this.draftDelta = { dx: 0, dy: 0, snappedAxis: null };
+    this.transform = null;
+    this.snappedAxis = null;
     this.draftPlan = null;
     this.draftPreviewCanvas = null;
     this.hasPendingDraft = false;
@@ -495,15 +520,11 @@ export class ProportionEditorModal {
 
   _discardDraft() {
     this._clearDraft();
-    if (this.mode === 'free_transform' && this.baseCanvas) {
-      this.draftTargetRect = {
-        x: 0,
-        y: 0,
-        w: this.baseCanvas.width,
-        h: this.baseCanvas.height,
-      };
+    if (this.mode === 'full_image') {
+      this._initFullImageTransform();
     }
-    this._updateStatus('已取消本次拖拽');
+    this._updateButtons();
+    this._updateStatus('已取消当前选框变换');
     this._render();
   }
 
@@ -522,17 +543,12 @@ export class ProportionEditorModal {
     this.operations.push(this.draftPlan.record);
 
     this._clearDraft();
-    if (this.mode === 'free_transform') {
-      this.draftTargetRect = {
-        x: 0,
-        y: 0,
-        w: this.baseCanvas.width,
-        h: this.baseCanvas.height,
-      };
+    if (this.mode === 'full_image') {
+      this._initFullImageTransform();
     }
     this._updateButtons();
     this._fitToStage();
-    this._showToast(`已应用第 ${this.operations.length} 步微调，可继续叠加或填入 Gemini`);
+    this._showToast(`已应用第 ${this.operations.length} 步变形，可继续框选下一处或填入 Gemini`);
     return true;
   }
 
@@ -551,9 +567,7 @@ export class ProportionEditorModal {
     this.baseRgba = getCanvasRgba(this.baseCanvas);
     this.operations = prev.operations;
     this._clearDraft();
-    if (this.mode === 'free_transform') {
-      this.draftTargetRect = { x: 0, y: 0, w: this.baseCanvas.width, h: this.baseCanvas.height };
-    }
+    if (this.mode === 'full_image') this._initFullImageTransform();
     this._updateButtons();
     this._fitToStage();
     this._updateStatus(`已撤销（当前累计 ${this.operations.length} 步）`);
@@ -570,9 +584,7 @@ export class ProportionEditorModal {
     this.baseRgba = getCanvasRgba(this.baseCanvas);
     this.operations = next.operations;
     this._clearDraft();
-    if (this.mode === 'free_transform') {
-      this.draftTargetRect = { x: 0, y: 0, w: this.baseCanvas.width, h: this.baseCanvas.height };
-    }
+    if (this.mode === 'full_image') this._initFullImageTransform();
     this._updateButtons();
     this._fitToStage();
     this._updateStatus(`已重做（当前累计 ${this.operations.length} 步）`);
@@ -591,9 +603,7 @@ export class ProportionEditorModal {
     this.baseRgba = getCanvasRgba(this.baseCanvas);
     this.operations = [];
     this._clearDraft();
-    if (this.mode === 'free_transform') {
-      this.draftTargetRect = { x: 0, y: 0, w: this.baseCanvas.width, h: this.baseCanvas.height };
-    }
+    if (this.mode === 'full_image') this._initFullImageTransform();
     this._updateButtons();
     this._fitToStage();
     this._updateStatus('已重置为原图');
@@ -628,111 +638,111 @@ export class ProportionEditorModal {
     this.els.overlay.classList.add('hidden');
   }
 
-  // Coordinate conversions between screen (stage CSS px) and active display image px
-  _getDisplayCanvas() {
-    if (this.comparing && this.originalCanvas) return this.originalCanvas;
-    if (this.hasPendingDraft && this.draftPreviewCanvas) return this.draftPreviewCanvas;
-    return this.baseCanvas;
-  }
-
+  // Coordinate conversions anchored stably to baseCanvas (0,0) -> (viewOffsetX, viewOffsetY)
   _screenToBase(clientX, clientY) {
     const rect = this.els.canvas.getBoundingClientRect();
     const sx = clientX - rect.left;
     const sy = clientY - rect.top;
-    const dispX = (sx - this.viewOffsetX) / this.viewScale;
-    const dispY = (sy - this.viewOffsetY) / this.viewScale;
-    const offX = this.hasPendingDraft && this.draftPlan ? this.draftPlan.canvas.offsetX : 0;
-    const offY = this.hasPendingDraft && this.draftPlan ? this.draftPlan.canvas.offsetY : 0;
     return {
-      x: dispX - offX,
-      y: dispY - offY,
+      x: (sx - this.viewOffsetX) / this.viewScale,
+      y: (sy - this.viewOffsetY) / this.viewScale,
       screenX: sx,
       screenY: sy,
     };
   }
 
-  _baseRectToScreen(rect) {
-    const offX = this.hasPendingDraft && this.draftPlan ? this.draftPlan.canvas.offsetX : 0;
-    const offY = this.hasPendingDraft && this.draftPlan ? this.draftPlan.canvas.offsetY : 0;
+  _baseToScreen(bx, by) {
     return {
-      x: this.viewOffsetX + (rect.x + offX) * this.viewScale,
-      y: this.viewOffsetY + (rect.y + offY) * this.viewScale,
-      w: rect.w * this.viewScale,
-      h: rect.h * this.viewScale,
+      x: this.viewOffsetX + bx * this.viewScale,
+      y: this.viewOffsetY + by * this.viewScale,
     };
   }
 
-  _displayRectToScreen(rect) {
-    return {
-      x: this.viewOffsetX + rect.x * this.viewScale,
-      y: this.viewOffsetY + rect.y * this.viewScale,
-      w: rect.w * this.viewScale,
-      h: rect.h * this.viewScale,
-    };
-  }
+  _getScreenBoxGeometry() {
+    if (!this.transform) return null;
+    const center = this._baseToScreen(this.transform.cx, this.transform.cy);
+    const w = this.transform.w * this.viewScale;
+    const h = this.transform.h * this.viewScale;
+    const angleDeg = this.transform.angleDeg || 0;
+    const rad = (angleDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
 
-  _getControlHandles(screenRect, includeCorners = true) {
-    const { x, y, w, h } = screenRect;
-    const mx = x + w / 2;
-    const my = y + h / 2;
+    const toScreen = (lx, ly) => ({
+      x: center.x + lx * cos - ly * sin,
+      y: center.y + lx * sin + ly * cos,
+    });
+
+    const hw = w / 2;
+    const hh = h / 2;
+
     const handles = [
-      { id: 'w', x, y: my, cursor: 'ew-resize' },
-      { id: 'e', x: x + w, y: my, cursor: 'ew-resize' },
-      { id: 'n', x: mx, y, cursor: 'ns-resize' },
-      { id: 's', x: mx, y: y + h, cursor: 'ns-resize' },
+      { id: 'nw', ...toScreen(-hw, -hh), baseAngle: 45 },
+      { id: 'n', ...toScreen(0, -hh), baseAngle: 90 },
+      { id: 'ne', ...toScreen(hw, -hh), baseAngle: 135 },
+      { id: 'e', ...toScreen(hw, 0), baseAngle: 0 },
+      { id: 'se', ...toScreen(hw, hh), baseAngle: 45 },
+      { id: 's', ...toScreen(0, hh), baseAngle: 90 },
+      { id: 'sw', ...toScreen(-hw, hh), baseAngle: 135 },
+      { id: 'w', ...toScreen(-hw, 0), baseAngle: 0 },
     ];
-    if (includeCorners) {
-      handles.push(
-        { id: 'nw', x, y, cursor: 'nwse-resize' },
-        { id: 'ne', x: x + w, y, cursor: 'nesw-resize' },
-        { id: 'sw', x, y: y + h, cursor: 'nesw-resize' },
-        { id: 'se', x: x + w, y: y + h, cursor: 'nwse-resize' }
-      );
-    }
-    return handles;
+
+    const topMid = toScreen(0, -hh);
+    const rotateHandle = toScreen(0, -hh - ROTATE_STEM_PX);
+
+    return {
+      cx: center.x,
+      cy: center.y,
+      w,
+      h,
+      angleDeg,
+      corners: [handles[0], handles[2], handles[4], handles[6]],
+      handles,
+      topMid,
+      rotateHandle,
+    };
   }
 
-  _hitTestHandles(screenX, screenY, screenRect, includeCorners = true) {
-    const handles = this._getControlHandles(screenRect, includeCorners);
-    const hitR = HANDLE_RADIUS + 6;
-    for (const h of handles) {
-      if (Math.hypot(screenX - h.x, screenY - h.y) <= hitR) {
-        return h;
+  _cursorForRotatedHandle(baseAngle, boxAngleDeg) {
+    const a = (((baseAngle + boxAngleDeg) % 180) + 180) % 180;
+    if (a < 22.5 || a >= 157.5) return 'ew-resize';
+    if (a < 67.5) return 'nwse-resize';
+    if (a < 112.5) return 'ns-resize';
+    return 'nesw-resize';
+  }
+
+  _hitTestTransformBox(screenX, screenY) {
+    const geom = this._getScreenBoxGeometry();
+    if (!geom) return null;
+
+    // 1. Top rotation handle knob
+    if (Math.hypot(screenX - geom.rotateHandle.x, screenY - geom.rotateHandle.y) <= HANDLE_RADIUS + 8) {
+      return { type: 'rotate', cursor: ROTATE_CURSOR };
+    }
+
+    // 2. Eight resize handles
+    for (const h of geom.handles) {
+      if (Math.hypot(screenX - h.x, screenY - h.y) <= HANDLE_RADIUS + 6) {
+        return {
+          type: 'handle',
+          handle: h.id,
+          cursor: this._cursorForRotatedHandle(h.baseAngle, geom.angleDeg),
+        };
       }
     }
-    return null;
-  }
 
-  _pointInRect(px, py, r) {
-    return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
-  }
+    // 3. Inside rotated box -> move
+    const inside = isPointInRotatedBox(screenX, screenY, geom);
+    if (inside) {
+      return { type: 'move', cursor: 'move' };
+    }
 
-  _getActiveBoxScreenRect() {
-    if (this.mode === 'free_transform' && this.baseCanvas) {
-      if (this.hasPendingDraft && this.draftPlan) {
-        return this._displayRectToScreen(this.draftPlan.drawRect);
+    // 4. PS-style outer corner rotation zone (10..34px outside any corner)
+    for (const c of geom.corners) {
+      const dist = Math.hypot(screenX - c.x, screenY - c.y);
+      if (dist > HANDLE_RADIUS + 6 && dist <= 34) {
+        return { type: 'rotate', cursor: ROTATE_CURSOR };
       }
-      return this._displayRectToScreen({
-        x: 0,
-        y: 0,
-        w: this.baseCanvas.width,
-        h: this.baseCanvas.height,
-      });
-    }
-
-    if (this.mode === 'stretch') {
-      const rect = this.hasPendingDraft && this.draftTargetRect ? this.draftTargetRect : this.selection;
-      return rect ? this._baseRectToScreen(rect) : null;
-    }
-
-    if (this.mode === 'move_gap' && this.selection) {
-      const moved = {
-        x: this.selection.x + this.draftDelta.dx,
-        y: this.selection.y + this.draftDelta.dy,
-        w: this.selection.w,
-        h: this.selection.h,
-      };
-      return this._baseRectToScreen(moved);
     }
 
     return null;
@@ -745,103 +755,57 @@ export class ProportionEditorModal {
 
     const pt = this._screenToBase(e.clientX, e.clientY);
 
-    if (this.mode === 'free_transform') {
-      const boxScreen = this._getActiveBoxScreenRect();
-      const hit = boxScreen ? this._hitTestHandles(pt.screenX, pt.screenY, boxScreen, true) : null;
+    if (this.transform) {
+      const hit = this._hitTestTransformBox(pt.screenX, pt.screenY);
       if (hit) {
-        const startRect = this.draftTargetRect
-          ? { ...this.draftTargetRect }
-          : { x: 0, y: 0, w: this.baseCanvas.width, h: this.baseCanvas.height };
-        this.dragState = {
-          kind: 'free_handle',
-          handle: hit.id,
-          startScreenX: pt.screenX,
-          startScreenY: pt.screenY,
-          startRect,
-        };
-      }
-      return;
-    }
-
-    if (this.mode === 'stretch') {
-      const boxScreen = this._getActiveBoxScreenRect();
-      if (boxScreen) {
-        const hit = this._hitTestHandles(pt.screenX, pt.screenY, boxScreen, false);
-        if (hit) {
-          const baseTarget = this.draftTargetRect
-            ? { ...this.draftTargetRect }
-            : { ...this.selection };
+        if (hit.type === 'rotate') {
+          const startPointerAngle =
+            (Math.atan2(pt.y - this.transform.cy, pt.x - this.transform.cx) * 180) / Math.PI;
           this.dragState = {
-            kind: 'stretch_handle',
-            handle: hit.id,
-            startX: pt.x,
-            startY: pt.y,
-            startRect: baseTarget,
+            kind: 'rotate',
+            startPointerAngle,
+            startBoxAngle: this.transform.angleDeg || 0,
           };
           return;
         }
-        if (!this.hasPendingDraft && this._pointInRect(pt.screenX, pt.screenY, boxScreen)) {
+        if (hit.type === 'handle') {
           this.dragState = {
-            kind: 'move_selection_frame',
+            kind: 'resize_handle',
+            handle: hit.handle,
             startX: pt.x,
             startY: pt.y,
-            startSelection: { ...this.selection },
+            startTransform: { ...this.transform },
+          };
+          return;
+        }
+        if (hit.type === 'move') {
+          this.dragState = {
+            kind: 'move_box',
+            startX: pt.x,
+            startY: pt.y,
+            startTransform: { ...this.transform },
           };
           return;
         }
       }
-
-      // Start fresh selection (auto-commit existing draft if user starts a new box)
-      if (this.hasPendingDraft) this._commitDraft();
-      const clampedStart = {
-        x: clamp(pt.x, 0, this.baseCanvas.width),
-        y: clamp(pt.y, 0, this.baseCanvas.height),
-      };
-      this.selection = { x: clampedStart.x, y: clampedStart.y, w: 0, h: 0 };
-      this.draftTargetRect = null;
-      this.dragState = { kind: 'draw_selection', startX: clampedStart.x, startY: clampedStart.y };
-      this._render();
-      return;
     }
 
-    if (this.mode === 'move_gap') {
-      const boxScreen = this._getActiveBoxScreenRect();
-      if (boxScreen) {
-        if (!this.hasPendingDraft) {
-          const hit = this._hitTestHandles(pt.screenX, pt.screenY, boxScreen, true);
-          if (hit) {
-            this.dragState = {
-              kind: 'resize_selection_frame',
-              handle: hit.id,
-              startX: pt.x,
-              startY: pt.y,
-              startSelection: { ...this.selection },
-            };
-            return;
-          }
-        }
-        if (this._pointInRect(pt.screenX, pt.screenY, boxScreen)) {
-          this.dragState = {
-            kind: 'move_gap_drag',
-            startX: pt.x,
-            startY: pt.y,
-            startDelta: { ...this.draftDelta },
-          };
-          return;
-        }
-      }
+    // Clicked outside in full_image mode -> ignore (keep full-image transform active)
+    if (this.mode === 'full_image') return;
 
-      // Start fresh selection
-      if (this.hasPendingDraft) this._commitDraft();
-      const clampedStart = {
-        x: clamp(pt.x, 0, this.baseCanvas.width),
-        y: clamp(pt.y, 0, this.baseCanvas.height),
-      };
-      this.selection = { x: clampedStart.x, y: clampedStart.y, w: 0, h: 0 };
-      this.draftDelta = { dx: 0, dy: 0, snappedAxis: null };
-      this.dragState = { kind: 'draw_selection', startX: clampedStart.x, startY: clampedStart.y };
-      this._render();
+    // Clicked outside in selection mode -> commit existing transform if modified, then start fresh box
+    if (this.hasPendingDraft) {
+      this._commitDraft();
+    } else {
+      this._clearDraft();
     }
+
+    const startX = clamp(pt.x, 0, this.baseCanvas.width);
+    const startY = clamp(pt.y, 0, this.baseCanvas.height);
+    this.selection = { x: startX, y: startY, w: 0, h: 0 };
+    this.transform = null;
+    this.dragState = { kind: 'draw_selection', startX, startY };
+    this._render();
   }
 
   _onPointerMove(e) {
@@ -869,71 +833,64 @@ export class ProportionEditorModal {
       return;
     }
 
-    if (this.dragState.kind === 'move_selection_frame') {
-      const dx = pt.x - this.dragState.startX;
-      const dy = pt.y - this.dragState.startY;
-      const s = this.dragState.startSelection;
-      this.selection = {
-        x: clamp(Math.round(s.x + dx), 0, this.baseCanvas.width - s.w),
-        y: clamp(Math.round(s.y + dy), 0, this.baseCanvas.height - s.h),
-        w: s.w,
-        h: s.h,
+    if (this.dragState.kind === 'move_box') {
+      const origCx = this.selection.x + this.selection.w / 2;
+      const origCy = this.selection.y + this.selection.h / 2;
+      const targetCx = this.dragState.startTransform.cx + (pt.x - this.dragState.startX);
+      const targetCy = this.dragState.startTransform.cy + (pt.y - this.dragState.startY);
+
+      const snapped = snapDelta(targetCx - origCx, targetCy - origCy, {
+        lockAxis: e.shiftKey,
+        snapThreshold: 8,
+      });
+      this.snappedAxis = snapped.snappedAxis;
+      this.transform = {
+        ...this.dragState.startTransform,
+        cx: origCx + snapped.dx,
+        cy: origCy + snapped.dy,
       };
+      this._recomputeTransformDraft();
       this._render();
       return;
     }
 
-    if (this.dragState.kind === 'resize_selection_frame') {
-      const r = this._applyRectHandleDrag(
-        this.dragState.startSelection,
-        this.dragState.handle,
-        pt.x - this.dragState.startX,
-        pt.y - this.dragState.startY,
-        false
-      );
-      const clamped = clampRectToBounds(r, this.baseCanvas.width, this.baseCanvas.height);
-      if (clamped.w >= MIN_SELECTION_SIZE && clamped.h >= MIN_SELECTION_SIZE) {
-        this.selection = clamped;
-      }
-      this._render();
-      return;
-    }
-
-    if (this.dragState.kind === 'stretch_handle') {
+    if (this.dragState.kind === 'resize_handle') {
       const dx = pt.x - this.dragState.startX;
       const dy = pt.y - this.dragState.startY;
-      this.draftTargetRect = this._applyRectHandleDrag(
-        this.dragState.startRect,
+      const isFull = this.mode === 'full_image';
+      const minF = isFull ? 0.35 : 0.2;
+      const maxF = isFull ? 2.5 : 3.0;
+      this.snappedAxis = null;
+      this.transform = applyRotatedHandleDrag(
+        this.dragState.startTransform,
         this.dragState.handle,
         dx,
         dy,
-        false
+        {
+          lockAspect: e.shiftKey,
+          minW: Math.max(MIN_SELECTION_SIZE, this.selection.w * minF),
+          maxW: this.selection.w * maxF,
+          minH: Math.max(MIN_SELECTION_SIZE, this.selection.h * minF),
+          maxH: this.selection.h * maxF,
+        }
       );
-      this._recomputeStretchDraft();
+      this._recomputeTransformDraft();
       this._render();
       return;
     }
 
-    if (this.dragState.kind === 'move_gap_drag') {
-      const rawDx = this.dragState.startDelta.dx + (pt.x - this.dragState.startX);
-      const rawDy = this.dragState.startDelta.dy + (pt.y - this.dragState.startY);
-      this.draftDelta = snapDelta(rawDx, rawDy, { lockAxis: e.shiftKey, snapThreshold: 8 });
-      this._recomputeMoveDraft();
-      this._render();
-      return;
-    }
-
-    if (this.dragState.kind === 'free_handle') {
-      const dxImg = (pt.screenX - this.dragState.startScreenX) / this.viewScale;
-      const dyImg = (pt.screenY - this.dragState.startScreenY) / this.viewScale;
-      this.draftTargetRect = this._applyRectHandleDrag(
-        this.dragState.startRect,
-        this.dragState.handle,
-        dxImg,
-        dyImg,
-        e.shiftKey
-      );
-      this._recomputeFreeTransformDraft();
+    if (this.dragState.kind === 'rotate') {
+      const curPointerAngle =
+        (Math.atan2(pt.y - this.transform.cy, pt.x - this.transform.cx) * 180) / Math.PI;
+      const rawAngle =
+        this.dragState.startBoxAngle + (curPointerAngle - this.dragState.startPointerAngle);
+      const nextAngle = snapAngle(rawAngle, { stepLock: e.shiftKey });
+      this.snappedAxis = null;
+      this.transform = {
+        ...this.transform,
+        angleDeg: nextAngle,
+      };
+      this._recomputeTransformDraft();
       this._render();
     }
   }
@@ -948,6 +905,7 @@ export class ProportionEditorModal {
 
     const kind = this.dragState.kind;
     this.dragState = null;
+    this.snappedAxis = null;
 
     if (kind === 'draw_selection') {
       if (
@@ -956,170 +914,89 @@ export class ProportionEditorModal {
         this.selection.h < MIN_SELECTION_SIZE
       ) {
         this.selection = null;
-        this._updateStatus('选区过小已忽略，请重新拖动框选');
+        this.transform = null;
+        this._updateStatus('选区过小已忽略，请重新拖出选框');
       } else {
         this.selection = clampRectToBounds(
           this.selection,
           this.baseCanvas.width,
           this.baseCanvas.height
         );
-        this._updateStatus(
-          this.mode === 'stretch'
-            ? '选区已建立 · 请拖动四边蓝色手柄拉长或压缩'
-            : '选区已建立 · 请按住选区内部往外拖动移位'
-        );
+        this.transform = {
+          cx: this.selection.x + this.selection.w / 2,
+          cy: this.selection.y + this.selection.h / 2,
+          w: this.selection.w,
+          h: this.selection.h,
+          angleDeg: 0,
+        };
+        this._updateStatus('选框就绪 · 拖框内移动 · 拖 8 点拉伸 · 拖顶部圆柄/角外旋转');
       }
-      this._render();
     }
 
     this._updateButtons();
+    this._render();
   }
 
-  _applyRectHandleDrag(startRect, handle, dx, dy, lockAspect) {
-    let { x, y, w, h } = startRect;
-    const aspect = startRect.w / Math.max(1, startRect.h);
-
-    if (handle.includes('e')) w = Math.max(MIN_SELECTION_SIZE, startRect.w + dx);
-    if (handle.includes('s')) h = Math.max(MIN_SELECTION_SIZE, startRect.h + dy);
-    if (handle.includes('w')) {
-      const newW = Math.max(MIN_SELECTION_SIZE, startRect.w - dx);
-      x = startRect.x + (startRect.w - newW);
-      w = newW;
-    }
-    if (handle.includes('n')) {
-      const newH = Math.max(MIN_SELECTION_SIZE, startRect.h - dy);
-      y = startRect.y + (startRect.h - newH);
-      h = newH;
-    }
-
-    if (lockAspect && handle.length === 2) {
-      const scaleW = w / startRect.w;
-      const scaleH = h / startRect.h;
-      const scale = Math.abs(scaleW - 1) >= Math.abs(scaleH - 1) ? scaleW : scaleH;
-      const nextW = Math.max(MIN_SELECTION_SIZE, startRect.w * scale);
-      const nextH = Math.max(MIN_SELECTION_SIZE, nextW / aspect);
-      if (handle.includes('w')) x = startRect.x + (startRect.w - nextW);
-      if (handle.includes('n')) y = startRect.y + (startRect.h - nextH);
-      w = nextW;
-      h = nextH;
-    }
-
-    return { x, y, w, h };
-  }
-
-  _recomputeStretchDraft() {
-    if (!this.selection || !this.draftTargetRect) return;
-    const plan = computeStretchPlan(
+  _recomputeTransformDraft() {
+    if (!this.selection || !this.transform) return;
+    const isFullImage = this.mode === 'full_image';
+    const plan = computeUnifiedTransformPlan(
       this.baseCanvas.width,
       this.baseCanvas.height,
       this.selection,
-      this.draftTargetRect
+      this.transform,
+      {
+        rgba: this.baseRgba,
+        bgColor: this.bgColor,
+        gapMode: this.gapMode,
+        isFullImage,
+      }
     );
-    this.draftPlan = plan;
-    this.draftPreviewCanvas = renderStretchToCanvas(this.baseCanvas, this.bgColor, plan);
-    this.hasPendingDraft = true;
-    this.els.draftBar.classList.remove('hidden');
 
-    const { deltaXPercent, deltaYPercent } = plan.record;
-    const parts = [];
-    if (deltaXPercent !== 0) parts.push(`宽度 ${deltaXPercent > 0 ? '+' : ''}${deltaXPercent}%`);
-    if (deltaYPercent !== 0) parts.push(`高度 ${deltaYPercent > 0 ? '+' : ''}${deltaYPercent}%`);
-    this._updateStatus(
-      parts.length ? `局部拉伸 · <strong>${parts.join(' · ')}</strong>` : '局部拉伸 · 0%'
-    );
-    this._updateButtons();
-  }
-
-  _recomputeMoveDraft() {
-    if (!this.selection) return;
-    if (Math.abs(this.draftDelta.dx) < 2 && Math.abs(this.draftDelta.dy) < 2) {
-      this.hasPendingDraft = false;
-      this.draftPreviewCanvas = null;
+    if (!plan.hasActualChange) {
       this.draftPlan = null;
+      this.draftPreviewCanvas = null;
+      this.hasPendingDraft = false;
       this.els.draftBar.classList.add('hidden');
-      this._updateStatus('平移补空 · 0px');
+      this._updateStatus(isFullImage ? '整图变形 · 0%' : '选框已归位 · 无变动');
+      this._updateButtons();
       return;
     }
 
-    const plan = computeMoveGapPlan(
-      this.baseCanvas.width,
-      this.baseCanvas.height,
-      this.selection,
-      this.draftDelta.dx,
-      this.draftDelta.dy,
-      { rgba: this.baseRgba, bgColor: this.bgColor, gapMode: this.gapMode }
-    );
     this.draftPlan = plan;
-    this.draftPreviewCanvas = renderMoveGapToCanvas(this.baseCanvas, this.bgColor, plan);
+    this.draftPreviewCanvas = renderUnifiedTransformToCanvas(this.baseCanvas, this.bgColor, plan);
     this.hasPendingDraft = true;
     this.els.draftBar.classList.remove('hidden');
 
-    const { direction, shiftPercent, deltaX, deltaY } = plan.record;
-    const dist = Math.round(Math.hypot(deltaX, deltaY));
-    this._updateStatus(
-      `平移补空 · <strong>${direction} ${dist}px (${shiftPercent}%)</strong>`
-    );
-    this._updateButtons();
-  }
+    const { deltaXPercent, deltaYPercent, direction, deltaX, deltaY, angleDeg } = plan.record;
+    const parts = [];
+    if (Math.abs(deltaXPercent) >= 1) {
+      parts.push(`宽 ${deltaXPercent > 0 ? '+' : ''}${deltaXPercent}%`);
+    }
+    if (Math.abs(deltaYPercent) >= 1) {
+      parts.push(`高 ${deltaYPercent > 0 ? '+' : ''}${deltaYPercent}%`);
+    }
+    if (!isFullImage && direction && Math.hypot(deltaX, deltaY) >= 4) {
+      parts.push(`${direction} ${Math.round(Math.hypot(deltaX, deltaY))}px`);
+    }
+    if (Math.abs(angleDeg) >= 0.5) {
+      parts.push(`${angleDeg > 0 ? '顺时针' : '逆时针'} ${Math.abs(angleDeg)}°`);
+    }
 
-  _recomputeFreeTransformDraft() {
-    if (!this.draftTargetRect) return;
-    const plan = computeFreeTransformPlan(
-      this.baseCanvas.width,
-      this.baseCanvas.height,
-      this.draftTargetRect
-    );
-    this.draftPlan = plan;
-    this.draftPreviewCanvas = renderFreeTransformToCanvas(this.baseCanvas, this.bgColor, plan);
-    this.hasPendingDraft = true;
-    this.els.draftBar.classList.remove('hidden');
-
-    const { widthPercentChange, heightPercentChange } = plan.record;
-    this._updateStatus(
-      `自由变换 · <strong>宽 ${widthPercentChange >= 0 ? '+' : ''}${widthPercentChange}% · 高 ${
-        heightPercentChange >= 0 ? '+' : ''
-      }${heightPercentChange}%</strong>`
-    );
+    const prefix = isFullImage ? '整图变形' : '选区变形';
+    this._updateStatus(`${prefix} · <strong>${parts.join(' · ') || '微调中'}</strong>`);
     this._updateButtons();
   }
 
   _updateHoverCursor(screenX, screenY) {
-    const box = this._getActiveBoxScreenRect();
-    if (!box) {
-      this.els.canvas.style.cursor = 'crosshair';
-      return;
-    }
-
-    if (this.mode === 'free_transform') {
-      const hit = this._hitTestHandles(screenX, screenY, box, true);
-      this.els.canvas.style.cursor = hit ? hit.cursor : 'default';
-      return;
-    }
-
-    if (this.mode === 'stretch') {
-      const hit = this._hitTestHandles(screenX, screenY, box, false);
+    if (this.transform) {
+      const hit = this._hitTestTransformBox(screenX, screenY);
       if (hit) {
         this.els.canvas.style.cursor = hit.cursor;
-      } else if (!this.hasPendingDraft && this._pointInRect(screenX, screenY, box)) {
-        this.els.canvas.style.cursor = 'move';
-      } else {
-        this.els.canvas.style.cursor = 'crosshair';
+        return;
       }
-      return;
     }
-
-    if (this.mode === 'move_gap') {
-      if (!this.hasPendingDraft) {
-        const hit = this._hitTestHandles(screenX, screenY, box, true);
-        if (hit) {
-          this.els.canvas.style.cursor = hit.cursor;
-          return;
-        }
-      }
-      this.els.canvas.style.cursor = this._pointInRect(screenX, screenY, box)
-        ? 'grab'
-        : 'crosshair';
-    }
+    this.els.canvas.style.cursor = this.mode === 'full_image' ? 'default' : 'crosshair';
   }
 
   _render() {
@@ -1128,86 +1005,168 @@ export class ProportionEditorModal {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, rect.width, rect.height);
 
-    const imgCanvas = this._getDisplayCanvas();
+    const imgCanvas = this.comparing
+      ? this.originalCanvas
+      : this.hasPendingDraft && this.draftPreviewCanvas
+      ? this.draftPreviewCanvas
+      : this.baseCanvas;
     if (!imgCanvas) return;
 
+    // Anchor baseCanvas (0,0) stably so expanding canvas on left/top never jumps on screen
+    const expandOffX =
+      !this.comparing && this.hasPendingDraft && this.draftPlan ? this.draftPlan.canvas.offsetX : 0;
+    const expandOffY =
+      !this.comparing && this.hasPendingDraft && this.draftPlan ? this.draftPlan.canvas.offsetY : 0;
+
+    const drawX = this.viewOffsetX - expandOffX * this.viewScale;
+    const drawY = this.viewOffsetY - expandOffY * this.viewScale;
     const drawW = imgCanvas.width * this.viewScale;
     const drawH = imgCanvas.height * this.viewScale;
 
-    // Subtle elevation frame around artwork
     ctx.save();
     ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
     ctx.shadowBlur = 24;
     ctx.fillStyle = this.bgColor.css;
-    ctx.fillRect(this.viewOffsetX, this.viewOffsetY, drawW, drawH);
+    ctx.fillRect(drawX, drawY, drawW, drawH);
     ctx.restore();
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(imgCanvas, this.viewOffsetX, this.viewOffsetY, drawW, drawH);
+    ctx.drawImage(imgCanvas, drawX, drawY, drawW, drawH);
 
-    // Subtle canvas outline
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(this.viewOffsetX + 0.5, this.viewOffsetY + 0.5, drawW - 1, drawH - 1);
+    ctx.strokeRect(drawX + 0.5, drawY + 0.5, drawW - 1, drawH - 1);
 
     if (this.comparing) {
       ctx.save();
       ctx.fillStyle = 'rgba(255, 46, 178, 0.9)';
-      ctx.fillRect(this.viewOffsetX + 12, this.viewOffsetY + 12, 74, 24);
+      ctx.fillRect(drawX + 12, drawY + 12, 74, 24);
       ctx.fillStyle = '#fff';
       ctx.font = '600 12px sans-serif';
-      ctx.fillText('原图对比', this.viewOffsetX + 24, this.viewOffsetY + 28);
+      ctx.fillText('原图对比', drawX + 24, drawY + 28);
       ctx.restore();
       return;
     }
 
-    // Draw snap axis guide line during move_gap
-    if (this.mode === 'move_gap' && this.selection && this.draftDelta.snappedAxis) {
-      const box = this._getActiveBoxScreenRect();
-      if (box) {
-        ctx.save();
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        if (this.draftDelta.snappedAxis === 'x') {
-          const cy = box.y + box.h / 2;
-          ctx.moveTo(this.viewOffsetX, cy);
-          ctx.lineTo(this.viewOffsetX + drawW, cy);
-        } else {
-          const cx = box.x + box.w / 2;
-          ctx.moveTo(cx, this.viewOffsetY);
-          ctx.lineTo(cx, this.viewOffsetY + drawH);
-        }
-        ctx.stroke();
-        ctx.restore();
-      }
+    // Drawing initial marquee selection rectangle
+    if (this.dragState?.kind === 'draw_selection' && this.selection) {
+      const p0 = this._baseToScreen(this.selection.x, this.selection.y);
+      const sw = this.selection.w * this.viewScale;
+      const sh = this.selection.h * this.viewScale;
+      ctx.save();
+      ctx.fillStyle = 'rgba(79, 140, 255, 0.12)';
+      ctx.fillRect(p0.x, p0.y, sw, sh);
+      ctx.strokeStyle = '#4f8cff';
+      ctx.lineWidth = 1.75;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(p0.x, p0.y, sw, sh);
+      ctx.restore();
+      return;
     }
 
-    // Draw interactive box & handles
-    const box = this._getActiveBoxScreenRect();
-    if (box && box.w > 1 && box.h > 1) {
+    // Axis snap guide line while moving
+    if (this.snappedAxis && this.transform) {
+      const center = this._baseToScreen(this.transform.cx, this.transform.cy);
       ctx.save();
-      const borderColor = this.mode === 'move_gap' ? '#ff4dc4' : '#4f8cff';
-      ctx.strokeStyle = borderColor;
-      ctx.lineWidth = 1.75;
-      ctx.setLineDash(this.mode === 'free_transform' ? [] : [6, 4]);
-      ctx.strokeRect(box.x, box.y, box.w, box.h);
-      ctx.setLineDash([]);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      if (this.snappedAxis === 'x') {
+        ctx.moveTo(drawX, center.y);
+        ctx.lineTo(drawX + drawW, center.y);
+      } else {
+        ctx.moveTo(center.x, drawY);
+        ctx.lineTo(center.x, drawY + drawH);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
 
-      const showCorners =
-        this.mode === 'free_transform' || (this.mode === 'move_gap' && !this.hasPendingDraft);
-      const handles = this._getControlHandles(box, showCorners);
-      for (const h of handles) {
+    // Draw unified PS transform box (rotated outline + 8 handles + top rotation stem & knob + center pivot)
+    const geom = this._getScreenBoxGeometry();
+    if (geom && geom.w > 1 && geom.h > 1) {
+      ctx.save();
+      const accent = '#4f8cff';
+
+      // Outline polygon
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      ctx.moveTo(geom.corners[0].x, geom.corners[0].y);
+      ctx.lineTo(geom.corners[1].x, geom.corners[1].y);
+      ctx.lineTo(geom.corners[2].x, geom.corners[2].y);
+      ctx.lineTo(geom.corners[3].x, geom.corners[3].y);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Rotation stem line
+      ctx.beginPath();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.5;
+      ctx.moveTo(geom.topMid.x, geom.topMid.y);
+      ctx.lineTo(geom.rotateHandle.x, geom.rotateHandle.y);
+      ctx.stroke();
+
+      // Rotation handle circle (distinct warm highlight ring so it's unmistakable)
+      ctx.beginPath();
+      ctx.fillStyle = '#1b2230';
+      ctx.strokeStyle = '#ff4dc4';
+      ctx.lineWidth = 2.2;
+      ctx.arc(geom.rotateHandle.x, geom.rotateHandle.y, HANDLE_RADIUS + 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Small curved rotation indicator inside knob
+      ctx.beginPath();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.4;
+      ctx.arc(geom.rotateHandle.x, geom.rotateHandle.y, 3.2, -Math.PI * 0.75, Math.PI * 0.55);
+      ctx.stroke();
+
+      // Center pivot crosshair
+      ctx.strokeStyle = 'rgba(79, 140, 255, 0.75)';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(geom.cx - 6, geom.cy);
+      ctx.lineTo(geom.cx + 6, geom.cy);
+      ctx.moveTo(geom.cx, geom.cy - 6);
+      ctx.lineTo(geom.cx, geom.cy + 6);
+      ctx.stroke();
+
+      // Eight resize handles
+      for (const h of geom.handles) {
+        const isCorner = h.id.length === 2;
         ctx.beginPath();
         ctx.fillStyle = '#ffffff';
-        ctx.strokeStyle = borderColor;
+        ctx.strokeStyle = accent;
         ctx.lineWidth = 2;
-        ctx.arc(h.x, h.y, HANDLE_RADIUS - 1, 0, Math.PI * 2);
+        if (isCorner) {
+          ctx.arc(h.x, h.y, HANDLE_RADIUS, 0, Math.PI * 2);
+        } else {
+          ctx.arc(h.x, h.y, HANDLE_RADIUS - 0.5, 0, Math.PI * 2);
+        }
         ctx.fill();
         ctx.stroke();
       }
+
+      // Live angle badge next to rotation handle when rotated
+      if (Math.abs(geom.angleDeg) >= 0.5) {
+        const label = `${geom.angleDeg > 0 ? '+' : ''}${geom.angleDeg}°`;
+        ctx.font = '600 11px sans-serif';
+        const tw = ctx.measureText(label).width;
+        const bx = geom.rotateHandle.x + 14;
+        const by = geom.rotateHandle.y - 11;
+        ctx.fillStyle = 'rgba(20, 24, 34, 0.9)';
+        ctx.strokeStyle = '#ff4dc4';
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by, tw + 12, 20);
+        ctx.strokeRect(bx, by, tw + 12, 20);
+        ctx.fillStyle = '#fff';
+        ctx.fillText(label, bx + 6, by + 14);
+      }
+
       ctx.restore();
     }
   }
@@ -1249,7 +1208,7 @@ export class ProportionEditorModal {
     if (!this.baseCanvas) return;
     const payload = await this._prepareExportPayload();
     if (!payload) {
-      this._showToast('请先拖拽调整比例，再填入 Gemini 输入框');
+      this._showToast('请先拖出选框并调整比例、位置或角度，再填入 Gemini');
       return;
     }
 
@@ -1291,7 +1250,7 @@ export class ProportionEditorModal {
   async _copyPromptToClipboard() {
     const payload = this.lastExport || (await this._prepareExportPayload());
     if (!payload) {
-      this._showToast('请先进行一次比例调整');
+      this._showToast('请先进行一次比例或角度调整');
       return;
     }
     try {

@@ -40,21 +40,65 @@ export function cloneCanvas(sourceCanvas) {
   return copy;
 }
 
+export function renderUnifiedTransformToCanvas(baseCanvas, bgColor, plan) {
+  const out = createOffscreenCanvas(plan.canvas.width, plan.canvas.height);
+  const ctx = out.getContext('2d');
+
+  // 1. Fill sampled studio background color
+  ctx.fillStyle = bgColor.css;
+  ctx.fillRect(0, 0, out.width, out.height);
+
+  // 2. For local selection transform, paint untouched base image, clear source footprint, and mark gaps
+  if (!plan.isFullImage) {
+    ctx.drawImage(baseCanvas, plan.canvas.offsetX, plan.canvas.offsetY);
+
+    ctx.fillStyle = bgColor.css;
+    ctx.fillRect(plan.clearRect.x, plan.clearRect.y, plan.clearRect.w, plan.clearRect.h);
+
+    if (plan.gapMode === 'magenta' && Array.isArray(plan.gapRects) && plan.gapRects.length) {
+      ctx.fillStyle = MAGENTA_HEX;
+      for (const gap of plan.gapRects) {
+        ctx.fillRect(gap.x, gap.y, gap.w, gap.h);
+      }
+    }
+  }
+
+  // 3. Paint transformed (stretched / moved / rotated) region on top at full resolution
+  const { cx, cy, w, h, angleDeg } = plan.drawTransform;
+  ctx.save();
+  ctx.translate(cx, cy);
+  if (angleDeg) {
+    ctx.rotate((angleDeg * Math.PI) / 180);
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(
+    baseCanvas,
+    plan.sourceRect.x,
+    plan.sourceRect.y,
+    plan.sourceRect.w,
+    plan.sourceRect.h,
+    -w / 2,
+    -h / 2,
+    w,
+    h
+  );
+  ctx.restore();
+
+  return out;
+}
+
 export function renderStretchToCanvas(baseCanvas, bgColor, plan) {
   const out = createOffscreenCanvas(plan.canvas.width, plan.canvas.height);
   const ctx = out.getContext('2d');
 
   ctx.fillStyle = bgColor.css;
   ctx.fillRect(0, 0, out.width, out.height);
-
-  // Base image shifted by expansion offset
   ctx.drawImage(baseCanvas, plan.canvas.offsetX, plan.canvas.offsetY);
 
-  // Clear original selection footprint so shrinking leaves clean background
   ctx.fillStyle = bgColor.css;
   ctx.fillRect(plan.clearRect.x, plan.clearRect.y, plan.clearRect.w, plan.clearRect.h);
 
-  // Draw stretched selection cleanly with high quality smoothing
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(
@@ -78,15 +122,11 @@ export function renderMoveGapToCanvas(baseCanvas, bgColor, plan) {
 
   ctx.fillStyle = bgColor.css;
   ctx.fillRect(0, 0, out.width, out.height);
-
-  // Base image shifted by expansion offset
   ctx.drawImage(baseCanvas, plan.canvas.offsetX, plan.canvas.offsetY);
 
-  // Clear original selection area with background color
   ctx.fillStyle = bgColor.css;
   ctx.fillRect(plan.clearRect.x, plan.clearRect.y, plan.clearRect.w, plan.clearRect.h);
 
-  // Highlight trimmed gap areas in magenta if requested
   if (plan.gapMode === 'magenta' && Array.isArray(plan.gapRects)) {
     ctx.fillStyle = MAGENTA_HEX;
     for (const gap of plan.gapRects) {
@@ -94,7 +134,6 @@ export function renderMoveGapToCanvas(baseCanvas, bgColor, plan) {
     }
   }
 
-  // Draw moved selection 1:1 without distortion on top
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(

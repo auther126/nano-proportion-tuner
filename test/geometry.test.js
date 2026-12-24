@@ -6,9 +6,13 @@ import {
   subtractRect,
   detectForegroundBoundsInRegion,
   snapDelta,
+  snapAngle,
+  getRotatedCorners,
+  applyRotatedHandleDrag,
   computeStretchPlan,
   computeMoveGapPlan,
   computeFreeTransformPlan,
+  computeUnifiedTransformPlan,
 } from '../src/core/geometry.js';
 
 function makeSolidRGBA(width, height, r, g, b, a = 255) {
@@ -158,4 +162,105 @@ test('computeFreeTransformPlan expands canvas when scaling up and centers when s
   assert.equal(wider.canvas.height, 500);
   // Shrunk height (460) should be vertically centered inside 500px canvas
   assert.equal(wider.drawRect.y, 20);
+});
+
+test('snapAngle snaps near 0 degrees and locks 15-degree steps with Shift', () => {
+  assert.equal(snapAngle(1.8, { stepLock: false }), 0);
+  assert.equal(snapAngle(-1.9, { stepLock: false }), 0);
+  assert.equal(snapAngle(12.4, { stepLock: false }), 12.4);
+  assert.equal(snapAngle(12.4, { stepLock: true }), 15);
+  assert.equal(snapAngle(-23, { stepLock: true }), -30);
+});
+
+test('applyRotatedHandleDrag keeps opposite edge anchored even when box is rotated 90 degrees', () => {
+  // Box rotated 90 deg clockwise: local +X points straight down (+Y world)
+  const start = { cx: 200, cy: 200, w: 100, h: 60, angleDeg: 90 };
+  const next = applyRotatedHandleDrag(start, 'e', 0, 20, { lockAspect: false });
+  assert.equal(Math.round(next.w), 120);
+  assert.equal(Math.round(next.h), 60);
+  assert.equal(Math.round(next.cx), 200);
+  assert.equal(Math.round(next.cy), 210);
+});
+
+test('getRotatedCorners computes 4 accurate rotated vertices', () => {
+  const corners = getRotatedCorners(100, 100, 40, 20, 90);
+  assert.equal(corners.length, 4);
+  // After 90 deg rotation, width 40 lies along Y (80..120), height 20 lies along X (90..110)
+  const xs = corners.map((p) => Math.round(p.x));
+  const ys = corners.map((p) => Math.round(p.y));
+  assert.equal(Math.min(...xs), 90);
+  assert.equal(Math.max(...xs), 110);
+  assert.equal(Math.min(...ys), 80);
+  assert.equal(Math.max(...ys), 120);
+});
+
+test('computeUnifiedTransformPlan combines stretch + move + rotate in one selection with magenta gap', () => {
+  const rgba = makeSolidRGBA(500, 300, 255, 255, 255);
+  // Car nose foreground inside selection {x: 80, y: 60, w: 120, h: 180} occupies y: 110..190
+  fillRectRGBA(rgba, 500, { x: 90, y: 110, w: 110, h: 80 }, 40, 50, 70);
+
+  const selection = { x: 80, y: 60, w: 120, h: 180 };
+  const plan = computeUnifiedTransformPlan(
+    500,
+    300,
+    selection,
+    { cx: 100, cy: 150, w: 150, h: 180, angleDeg: -12 },
+    { rgba, bgColor: { r: 255, g: 255, b: 255 }, gapMode: 'magenta', isFullImage: false }
+  );
+
+  assert.equal(plan.record.type, 'transform');
+  assert.equal(plan.record.isFullImage, false);
+  assert.equal(plan.record.deltaX, -40);
+  assert.equal(plan.record.deltaXPercent, 25);
+  assert.equal(plan.record.angleDeg, -12);
+  assert.equal(plan.record.hasGap, true);
+  assert.ok(plan.gapRects.length >= 1);
+  // Trimmed magenta gap height should stay close to foreground (80px), not full 180px selection
+  assert.ok(plan.gapRects[0].h <= 96, `expected trimmed gap height <= 96, got ${plan.gapRects[0].h}`);
+});
+
+test('computeUnifiedTransformPlan emits no magenta gap for pure in-place stretch or full-image transform', () => {
+  const rgba = makeSolidRGBA(400, 200, 255, 255, 255);
+  fillRectRGBA(rgba, 400, { x: 50, y: 50, w: 100, h: 100 }, 20, 30, 40);
+
+  const pureStretch = computeUnifiedTransformPlan(
+    400,
+    200,
+    { x: 50, y: 50, w: 100, h: 100 },
+    { cx: 100, cy: 100, w: 130, h: 100, angleDeg: 0 },
+    { rgba, bgColor: { r: 255, g: 255, b: 255 }, gapMode: 'magenta', isFullImage: false }
+  );
+  assert.equal(pureStretch.gapRects.length, 0);
+  assert.equal(pureStretch.record.hasGap, false);
+
+  const fullRotate = computeUnifiedTransformPlan(
+    400,
+    200,
+    { x: 0, y: 0, w: 400, h: 200 },
+    { cx: 200, cy: 100, w: 440, h: 180, angleDeg: 5 },
+    { rgba, bgColor: { r: 255, g: 255, b: 255 }, gapMode: 'magenta', isFullImage: true }
+  );
+  assert.equal(fullRotate.gapRects.length, 0);
+  assert.equal(fullRotate.record.isFullImage, true);
+  assert.ok(fullRotate.canvas.width > 400);
+});
+
+test('computeUnifiedTransformPlan does not misclassify single-edge stretch as translation or gap', () => {
+  const rgba = makeSolidRGBA(500, 300, 255, 255, 255);
+  fillRectRGBA(rgba, 500, { x: 100, y: 100, w: 120, h: 100 }, 30, 40, 60);
+
+  // Pull left edge outward by 40px while right edge stays anchored at x=220
+  const plan = computeUnifiedTransformPlan(
+    500,
+    300,
+    { x: 100, y: 100, w: 120, h: 100 },
+    { cx: 140, cy: 150, w: 160, h: 100, angleDeg: 0 },
+    { rgba, bgColor: { r: 255, g: 255, b: 255 }, gapMode: 'magenta', isFullImage: false }
+  );
+
+  assert.equal(plan.record.deltaX, 0);
+  assert.equal(plan.record.direction, '');
+  assert.equal(plan.record.deltaXPercent, 33);
+  assert.equal(plan.gapRects.length, 0);
+  assert.equal(plan.record.hasGap, false);
 });

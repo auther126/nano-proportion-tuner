@@ -412,3 +412,287 @@ export function computeFreeTransformPlan(origW, origH, targetRect) {
     },
   };
 }
+
+export function normalizeAngleDeg(angleDeg) {
+  let a = ((angleDeg + 180) % 360 + 360) % 360 - 180;
+  if (a === -180) a = 180;
+  return a;
+}
+
+export function snapAngle(angleDeg, { stepLock = false, snapZeroThreshold = 2.2 } = {}) {
+  const norm = normalizeAngleDeg(angleDeg);
+  if (stepLock) {
+    return normalizeAngleDeg(Math.round(norm / 15) * 15);
+  }
+  if (Math.abs(norm) <= snapZeroThreshold) {
+    return 0;
+  }
+  return Number(norm.toFixed(1));
+}
+
+export function getRotatedCorners(cx, cy, w, h, angleDeg) {
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const hw = w / 2;
+  const hh = h / 2;
+  const localCorners = [
+    { x: -hw, y: -hh }, // nw
+    { x: hw, y: -hh }, // ne
+    { x: hw, y: hh }, // se
+    { x: -hw, y: hh }, // sw
+  ];
+  return localCorners.map((p) => ({
+    x: cx + p.x * cos - p.y * sin,
+    y: cy + p.x * sin + p.y * cos,
+  }));
+}
+
+export function getPointsBounds(points) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { x: minX, y: minY, w: Math.max(0, maxX - minX), h: Math.max(0, maxY - minY) };
+}
+
+export function worldToBoxLocal(px, py, box) {
+  const rad = ((box.angleDeg || 0) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const vx = px - box.cx;
+  const vy = py - box.cy;
+  return {
+    x: vx * cos + vy * sin,
+    y: -vx * sin + vy * cos,
+  };
+}
+
+export function isPointInRotatedBox(px, py, box) {
+  const local = worldToBoxLocal(px, py, box);
+  return Math.abs(local.x) <= box.w / 2 && Math.abs(local.y) <= box.h / 2;
+}
+
+export function applyRotatedHandleDrag(
+  startTransform,
+  handle,
+  dxWorld,
+  dyWorld,
+  { lockAspect = false, minW = MIN_SELECTION_SIZE, maxW = Infinity, minH = MIN_SELECTION_SIZE, maxH = Infinity } = {}
+) {
+  const { cx, cy, w, h, angleDeg = 0 } = startTransform;
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const localDx = dxWorld * cos + dyWorld * sin;
+  const localDy = -dxWorld * sin + dyWorld * cos;
+
+  let nextW = w;
+  let nextH = h;
+  let shiftLocalX = 0;
+  let shiftLocalY = 0;
+
+  if (handle.includes('e')) {
+    nextW = clamp(w + localDx, minW, maxW);
+    shiftLocalX = (nextW - w) / 2;
+  } else if (handle.includes('w')) {
+    nextW = clamp(w - localDx, minW, maxW);
+    shiftLocalX = -(nextW - w) / 2;
+  }
+
+  if (handle.includes('s')) {
+    nextH = clamp(h + localDy, minH, maxH);
+    shiftLocalY = (nextH - h) / 2;
+  } else if (handle.includes('n')) {
+    nextH = clamp(h - localDy, minH, maxH);
+    shiftLocalY = -(nextH - h) / 2;
+  }
+
+  if (lockAspect && handle.length === 2) {
+    const scaleW = nextW / Math.max(1, w);
+    const scaleH = nextH / Math.max(1, h);
+    let scale = Math.abs(scaleW - 1) >= Math.abs(scaleH - 1) ? scaleW : scaleH;
+    const minScale = Math.max(minW / Math.max(1, w), minH / Math.max(1, h));
+    const maxScale = Math.min(maxW / Math.max(1, w), maxH / Math.max(1, h));
+    scale = clamp(scale, minScale, maxScale);
+    nextW = w * scale;
+    nextH = h * scale;
+    shiftLocalX = (handle.includes('e') ? 1 : -1) * ((nextW - w) / 2);
+    shiftLocalY = (handle.includes('s') ? 1 : -1) * ((nextH - h) / 2);
+  }
+
+  const nextCx = cx + shiftLocalX * cos - shiftLocalY * sin;
+  const nextCy = cy + shiftLocalX * sin + shiftLocalY * cos;
+
+  return {
+    cx: nextCx,
+    cy: nextCy,
+    w: nextW,
+    h: nextH,
+    angleDeg,
+  };
+}
+
+export function computeUnifiedTransformPlan(
+  origW,
+  origH,
+  selection,
+  transform,
+  { rgba = null, bgColor = null, gapMode = 'magenta', isFullImage = false } = {}
+) {
+  const src = isFullImage
+    ? { x: 0, y: 0, w: origW, h: origH }
+    : clampRectToBounds(selection, origW, origH);
+
+  const minFactor = isFullImage ? 0.35 : 0.2;
+  const maxFactor = isFullImage ? 2.5 : 3.0;
+  const clampedW = clamp(
+    Math.round(transform.w),
+    Math.max(MIN_SELECTION_SIZE, Math.round(src.w * minFactor)),
+    Math.round(src.w * maxFactor)
+  );
+  const clampedH = clamp(
+    Math.round(transform.h),
+    Math.max(MIN_SELECTION_SIZE, Math.round(src.h * minFactor)),
+    Math.round(src.h * maxFactor)
+  );
+  const angleDeg = normalizeAngleDeg(transform.angleDeg || 0);
+  const cx = Math.round(transform.cx);
+  const cy = Math.round(transform.cy);
+
+  const origCx = src.x + src.w / 2;
+  const origCy = src.y + src.h / 2;
+  const rawDx = Math.round(cx - origCx);
+  const rawDy = Math.round(cy - origCy);
+
+  const deltaXPercent = Math.round(((clampedW - src.w) / Math.max(1, src.w)) * 100);
+  const deltaYPercent = Math.round(((clampedH - src.h) / Math.max(1, src.h)) * 100);
+
+  const corners = getRotatedCorners(cx, cy, clampedW, clampedH, angleDeg);
+  const transformedBounds = getPointsBounds(corners);
+  const canvas = computeExpandedCanvas(origW, origH, transformedBounds);
+
+  const hasRotate = Math.abs(angleDeg) >= 1.5;
+  const hasStretch = Math.abs(deltaXPercent) >= 2 || Math.abs(deltaYPercent) >= 2;
+
+  // Distinguish true translation from center-shift caused by single-edge stretch/shrink
+  let dx = rawDx;
+  let dy = rawDy;
+  if (!hasRotate) {
+    const movedLeft = cx - clampedW / 2;
+    const movedRight = cx + clampedW / 2;
+    const movedTop = cy - clampedH / 2;
+    const movedBottom = cy + clampedH / 2;
+    if (Math.abs(movedLeft - src.x) <= 2 || Math.abs(movedRight - (src.x + src.w)) <= 2) {
+      dx = 0;
+    }
+    if (Math.abs(movedTop - src.y) <= 2 || Math.abs(movedBottom - (src.y + src.h)) <= 2) {
+      dy = 0;
+    }
+  }
+
+  const hasMove = Math.hypot(dx, dy) >= 4;
+
+  let gapRects = [];
+  if (!isFullImage && (hasMove || hasRotate)) {
+    const fgBounds =
+      rgba && bgColor
+        ? detectForegroundBoundsInRegion(rgba, origW, origH, src, bgColor)
+        : null;
+
+    if (hasRotate) {
+      // For rotation (with or without move/stretch), mark foreground footprint in source;
+      // the rotated selection is painted on top so only truly exposed seam wedges stay magenta.
+      if (fgBounds) {
+        const padX = Math.max(2, Math.round(fgBounds.w * 0.02));
+        const padY = Math.max(2, Math.round(fgBounds.h * 0.02));
+        const gx0 = Math.max(src.x, fgBounds.x - padX);
+        const gy0 = Math.max(src.y, fgBounds.y - padY);
+        const gx1 = Math.min(src.x + src.w, fgBounds.x + fgBounds.w + padX);
+        const gy1 = Math.min(src.y + src.h, fgBounds.y + fgBounds.h + padY);
+        gapRects = [{ x: gx0, y: gy0, w: Math.max(1, gx1 - gx0), h: Math.max(1, gy1 - gy0) }];
+      } else {
+        gapRects = [{ ...src }];
+      }
+    } else {
+      const movedRect = {
+        x: Math.round(cx - clampedW / 2),
+        y: Math.round(cy - clampedH / 2),
+        w: clampedW,
+        h: clampedH,
+      };
+      const rawGaps = subtractRect(src, movedRect);
+      const isHorizontalDominant = Math.abs(dx) >= Math.abs(dy);
+      gapRects = rawGaps.map((gap) => {
+        if (!fgBounds) return gap;
+        if (isHorizontalDominant) {
+          const pad = Math.max(4, Math.round(fgBounds.h * 0.02));
+          const y0 = Math.max(gap.y, fgBounds.y - pad);
+          const y1 = Math.min(gap.y + gap.h, fgBounds.y + fgBounds.h + pad);
+          if (y1 <= y0) return gap;
+          return { x: gap.x, y: y0, w: gap.w, h: y1 - y0 };
+        }
+        const pad = Math.max(4, Math.round(fgBounds.w * 0.02));
+        const x0 = Math.max(gap.x, fgBounds.x - pad);
+        const x1 = Math.min(gap.x + gap.w, fgBounds.x + fgBounds.w + pad);
+        if (x1 <= x0) return gap;
+        return { x: x0, y: gap.y, w: x1 - x0, h: gap.h };
+      });
+    }
+
+    gapRects = gapRects.map((g) => ({
+      x: g.x + canvas.offsetX,
+      y: g.y + canvas.offsetY,
+      w: g.w,
+      h: g.h,
+    }));
+  }
+
+  const isHorizontalDominant = Math.abs(dx) >= Math.abs(dy);
+  const shiftPercent = hasMove
+    ? Math.round((Math.hypot(dx, dy) / Math.max(1, isHorizontalDominant ? origW : origH)) * 100)
+    : 0;
+
+  return {
+    canvas,
+    isFullImage,
+    sourceRect: src,
+    clearRect: {
+      x: src.x + canvas.offsetX,
+      y: src.y + canvas.offsetY,
+      w: src.w,
+      h: src.h,
+    },
+    drawTransform: {
+      cx: cx + canvas.offsetX,
+      cy: cy + canvas.offsetY,
+      w: clampedW,
+      h: clampedH,
+      angleDeg,
+    },
+    gapRects,
+    gapMode,
+    hasActualChange: hasMove || hasRotate || hasStretch,
+    record: {
+      type: 'transform',
+      isFullImage,
+      regionHint: isFullImage ? '整张产品图' : describeRegionHint(src, origW, origH),
+      deltaX: dx,
+      deltaY: dy,
+      direction: hasMove ? describeMoveDirection(dx, dy) : '',
+      shiftPercent,
+      deltaXPercent,
+      deltaYPercent,
+      angleDeg: Number(angleDeg.toFixed(1)),
+      hasGap: !isFullImage && gapRects.length > 0,
+      gapMode,
+    },
+  };
+}
