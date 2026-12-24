@@ -4,9 +4,13 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: MENU_ID,
-      title: '用 Nano 比例微调编辑',
+      title: '用 AI 自由变换编辑',
       contexts: ['image'],
-      documentUrlPatterns: ['https://gemini.google.com/*'],
+      documentUrlPatterns: [
+        'https://gemini.google.com/*',
+        'https://chatgpt.com/*',
+        'https://chat.openai.com/*',
+      ],
     });
   });
 });
@@ -37,7 +41,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   (async () => {
     try {
-      const resp = await fetch(message.url, { credentials: 'include' });
+      let resp = await fetch(message.url, { credentials: 'include' });
+      if (!resp.ok) {
+        resp = await fetch(message.url, { credentials: 'omit' });
+      }
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }

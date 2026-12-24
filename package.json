@@ -1,9 +1,9 @@
 {
   "name": "nano-proportion-tuner",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Gemini 网页版 Nano 产品图极速比例微调扩展（局部拉伸 / 平移补空 / 自由变换）",
+  "description": "AI 自由变换：Gemini & ChatGPT 网页版 PS 风格自由变形扩展（同框拉伸 / 平移补空 / 旋转）",
   "scripts": {
     "test": "node --test test/*.test.js"
   }

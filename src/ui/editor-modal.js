@@ -28,9 +28,9 @@ const MODE_HINTS = {
   full_image: '整图自由变换：拖 8 点拉长/压低整车 · 拖顶部圆柄或角外旋转姿态（Shift 等比/15°）',
 };
 
-function createEditorMarkup() {
+function createEditorMarkup(platformName = 'Gemini') {
   return `
-    <div class="npt-backdrop" role="dialog" aria-modal="true" aria-label="Nano 比例微调">
+    <div class="npt-backdrop" role="dialog" aria-modal="true" aria-label="AI 自由变换">
       <div class="npt-shell">
         <div class="npt-topbar">
           <div class="npt-mode-group" role="tablist">
@@ -73,7 +73,7 @@ function createEditorMarkup() {
 
         <div class="npt-footer">
           <div class="npt-fallback-bar hidden" data-el="fallbackBar">
-            <span data-el="fallbackMsg">未能自动写入 Gemini 输入框，可使用下方一键兜底：</span>
+            <span data-el="fallbackMsg">未能自动写入 ${platformName} 输入框，可使用下方一键兜底：</span>
             <div class="npt-fallback-actions">
               <button class="npt-mini-btn" data-action="copyGuide" type="button">复制引导图</button>
               <button class="npt-mini-btn" data-action="downloadPair" type="button">下载图片</button>
@@ -83,7 +83,7 @@ function createEditorMarkup() {
 
           <div class="npt-footer-row">
             <div class="npt-options">
-              <label class="npt-checkbox-label" title="同时传入原图与引导图，可显著提升 Nano 保持材质与细节的准确度">
+              <label class="npt-checkbox-label" title="同时传入原图与引导图，可显著提升 AI 保持材质与细节的准确度">
                 <input type="checkbox" data-el="includeOriginal" checked />
                 <span>附带原图参考（推荐）</span>
               </label>
@@ -99,7 +99,7 @@ function createEditorMarkup() {
 
             <div class="npt-cta-group">
               <button class="npt-btn-secondary" data-action="copyGuide" type="button">仅复制图片</button>
-              <button class="npt-btn-primary" data-action="submit" type="button">填入 Gemini 输入框</button>
+              <button class="npt-btn-primary" data-action="submit" type="button">填入 ${platformName} 输入框</button>
             </div>
           </div>
         </div>
@@ -111,10 +111,11 @@ function createEditorMarkup() {
 const ROTATE_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-3-6.7L21 8'/%3E%3Cpath d='M21 3v5h-5'/%3E%3C/svg%3E") 11 11, grab`;
 
 export class ProportionEditorModal {
-  constructor({ cssText, onSubmit, onClose }) {
+  constructor({ cssText, onSubmit, onClose, platformName = 'Gemini' }) {
     this.cssText = cssText;
     this.onSubmit = onSubmit;
     this.onClose = onClose;
+    this.platformName = platformName;
 
     this.host = null;
     this.shadow = null;
@@ -173,7 +174,7 @@ export class ProportionEditorModal {
     this.shadow.appendChild(style);
 
     const wrapper = document.createElement('div');
-    wrapper.innerHTML = createEditorMarkup();
+    wrapper.innerHTML = createEditorMarkup(this.platformName);
     this.shadow.appendChild(wrapper.firstElementChild);
 
     this._prevBodyOverflow = document.body.style.overflow;
@@ -548,7 +549,7 @@ export class ProportionEditorModal {
     }
     this._updateButtons();
     this._fitToStage();
-    this._showToast(`已应用第 ${this.operations.length} 步变形，可继续框选下一处或填入 Gemini`);
+    this._showToast(`已应用第 ${this.operations.length} 步变形，可继续框选下一处或填入 ${this.platformName}`);
     return true;
   }
 
@@ -1208,7 +1209,7 @@ export class ProportionEditorModal {
     if (!this.baseCanvas) return;
     const payload = await this._prepareExportPayload();
     if (!payload) {
-      this._showToast('请先拖出选框并调整比例、位置或角度，再填入 Gemini');
+      this._showToast(`请先拖出选框并调整比例、位置或角度，再填入 ${this.platformName}`);
       return;
     }
 
@@ -1220,7 +1221,7 @@ export class ProportionEditorModal {
         this.destroy();
       } else {
         this.els.fallbackMsg.textContent =
-          result?.reason || '未能自动写入 Gemini 输入框，请用右侧一键兜底操作：';
+          result?.reason || `未能自动写入 ${this.platformName} 输入框，请用右侧一键兜底操作：`;
         this.els.fallbackBar.classList.remove('hidden');
       }
     } catch (err) {
@@ -1229,7 +1230,7 @@ export class ProportionEditorModal {
     } finally {
       if (this.els.submitBtn) {
         this.els.submitBtn.disabled = false;
-        this.els.submitBtn.textContent = '填入 Gemini 输入框';
+        this.els.submitBtn.textContent = `填入 ${this.platformName} 输入框`;
       }
     }
   }
@@ -1241,7 +1242,7 @@ export class ProportionEditorModal {
     try {
       const blob = await canvasToPngBlob(targetCanvas);
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-      this._showToast('已复制当前引导图，可直接到 Gemini 输入框按 Ctrl+V');
+      this._showToast(`已复制当前引导图，可直接到 ${this.platformName} 输入框按 Ctrl+V`);
     } catch {
       this._showToast('浏览器限制剪贴板写入，请改用“下载图片”');
     }

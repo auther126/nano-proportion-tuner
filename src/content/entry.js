@@ -70,9 +70,9 @@
         opacity: 1;
       }
     </style>
-    <button class="npt-pill" type="button" title="打开 Nano 比例微调">
+    <button class="npt-pill" type="button" title="打开 AI 自由变换">
       <span class="npt-dot"></span>
-      <span>调比例</span>
+      <span>自由变换</span>
     </button>
     <div class="npt-page-toast" role="status"></div>
   `;
@@ -153,26 +153,64 @@
   function isLikelyEditableImgQuick(target) {
     if (!(target instanceof HTMLImageElement)) return false;
     if (!target.src) return false;
-    if (target.closest('[data-npt-root], [data-npt-hover-host], header, nav')) return false;
+    if (target.closest('[data-npt-root], [data-npt-hover-host], header, nav, aside')) return false;
     const r = target.getBoundingClientRect();
     return r.width >= 160 && r.height >= 160;
   }
 
-  document.addEventListener(
-    'mouseover',
-    (e) => {
-      if (activeModal) return;
-      const target = e.target;
-      if (isLikelyEditableImgQuick(target)) {
-        cancelHidePill();
-        hoveredImg = target;
-        positionPill(target);
-      } else if (hoveredImg && target !== hoverHost && !hoverHost.contains(target)) {
-        scheduleHidePill();
+  function findEditableImgUnderPointer(clientX, clientY, fallbackTarget) {
+    if (isLikelyEditableImgQuick(fallbackTarget)) {
+      return fallbackTarget;
+    }
+    if (typeof document.elementsFromPoint === 'function') {
+      const stack = document.elementsFromPoint(clientX, clientY);
+      for (const el of stack) {
+        if (el === hoverHost || hoverHost.contains(el)) return hoveredImg;
+        if (isLikelyEditableImgQuick(el)) return el;
+        // Handle wrapper containers that wrap a single large image
+        if (el instanceof HTMLElement && el.tagName !== 'BODY' && el.tagName !== 'HTML') {
+          const directImg = el.querySelector(':scope > img');
+          if (isLikelyEditableImgQuick(directImg)) {
+            const r = directImg.getBoundingClientRect();
+            if (
+              clientX >= r.left &&
+              clientX <= r.right &&
+              clientY >= r.top &&
+              clientY <= r.bottom
+            ) {
+              return directImg;
+            }
+          }
+        }
       }
-    },
-    true
-  );
+    }
+    return null;
+  }
+
+  let lastMoveCheck = 0;
+  function handlePointerHover(e) {
+    if (activeModal) return;
+    const now = performance.now();
+    if (e.type === 'mousemove' && now - lastMoveCheck < 60) return;
+    lastMoveCheck = now;
+
+    if (e.target === hoverHost || hoverHost.contains(e.target)) {
+      cancelHidePill();
+      return;
+    }
+
+    const found = findEditableImgUnderPointer(e.clientX, e.clientY, e.target);
+    if (found) {
+      cancelHidePill();
+      hoveredImg = found;
+      positionPill(found);
+    } else if (hoveredImg) {
+      scheduleHidePill();
+    }
+  }
+
+  document.addEventListener('mouseover', handlePointerHover, true);
+  document.addEventListener('mousemove', handlePointerHover, true);
 
   pillBtn.addEventListener('mouseenter', cancelHidePill);
   pillBtn.addEventListener('mouseleave', scheduleHidePill);
@@ -187,19 +225,35 @@
     true
   );
 
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('读取图片数据失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
   async function resolveImageDataUrl(srcUrl) {
     if (!srcUrl) throw new Error('无效图片地址');
     if (srcUrl.startsWith('data:')) return srcUrl;
 
     if (srcUrl.startsWith('blob:')) {
       const resp = await fetch(srcUrl);
-      const blob = await resp.blob();
-      return await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error('读取本地 Blob 图片失败'));
-        reader.readAsDataURL(blob);
-      });
+      return await blobToDataUrl(await resp.blob());
+    }
+
+    // Same-origin image endpoints (e.g. chatgpt.com/backend-api/estuary/content) work best in page context
+    try {
+      const parsed = new URL(srcUrl, location.href);
+      if (parsed.origin === location.origin) {
+        const resp = await fetch(parsed.href, { credentials: 'include' });
+        if (resp.ok) {
+          return await blobToDataUrl(await resp.blob());
+        }
+      }
+    } catch {
+      // Fall through to background proxy
     }
 
     const res = await chrome.runtime.sendMessage({
@@ -220,13 +274,15 @@
     }
 
     const { bridge, ProportionEditorModal, cssText } = await loadModules();
+    const profile = bridge.getActiveSiteProfile(document);
 
     const modal = new ProportionEditorModal({
       cssText,
+      platformName: profile.displayName,
       onSubmit: async (payload) => {
-        const res = await bridge.injectIntoGeminiComposer(payload);
+        const res = await bridge.injectIntoSiteComposer({ ...payload, profile });
         if (res.ok) {
-          showPageToast('已填入 Gemini 输入框，检查后按回车发送');
+          showPageToast(`已填入 ${profile.displayName} 输入框，检查后按回车发送`);
         }
         return res;
       },

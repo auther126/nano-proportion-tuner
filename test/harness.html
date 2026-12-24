@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nano 比例微调 · 离线沙盒验收页</title>
+  <title>AI 自由变换 · 双站点离线沙盒验收页</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -120,7 +120,36 @@
       font-size: 11px;
       color: #9cb0cc;
     }
-    .ql-editor {
+    .tab-group {
+      display: inline-flex;
+      background: #101319;
+      border: 1px solid #2b3446;
+      border-radius: 9px;
+      padding: 3px;
+      gap: 4px;
+    }
+    .tab-btn {
+      background: transparent;
+      color: #93a1b8;
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .tab-btn.active {
+      background: #2f6ef7;
+      color: #fff;
+    }
+    .gpt-thumb-bg {
+      width: 110px;
+      height: 84px;
+      border-radius: 8px;
+      background-size: cover;
+      background-position: center;
+      border: 1px solid #3c4861;
+    }
+    .ql-editor,
+    #prompt-textarea {
       min-height: 92px;
       padding: 10px 12px;
       border-radius: 10px;
@@ -132,7 +161,8 @@
       white-space: pre-wrap;
       outline: none;
     }
-    .ql-editor:focus {
+    .ql-editor:focus,
+    #prompt-textarea:focus {
       border-color: #4f8cff;
     }
     .label {
@@ -148,8 +178,8 @@
   <div class="container">
     <div class="header">
       <div>
-        <h1>Nano 比例微调 · 离线沙盒验收页</h1>
-        <div class="sub">模拟 Gemini 网页版生成图与富文本输入框，直接测试 PS 风格统一选框（同框拉伸 / 移动 / 旋转）与自动回填</div>
+        <h1>AI 自由变换 · 离线沙盒验收页</h1>
+        <div class="sub">模拟 Gemini 与 ChatGPT 网页版生成图与输入框，直接测试 PS 风格统一选框（同框拉伸 / 移动 / 旋转）与自动回填</div>
       </div>
       <label class="btn-secondary" style="padding:8px 14px;border-radius:9px;font-size:13px;cursor:pointer;">
         换一张本地产品图
@@ -166,27 +196,33 @@
         <img id="sampleProductImg" alt="概念车正侧视图示例" />
       </div>
       <div class="toolbar">
-        <button id="openEditorBtn" class="btn-primary" type="button">✦ 打开比例微调工作台</button>
+        <button id="openEditorBtn" class="btn-primary" type="button">✦ 打开 AI 自由变换工作台</button>
         <button id="clearComposerBtn" class="btn-secondary" type="button">清空模拟输入框</button>
       </div>
     </div>
 
     <div class="card">
-      <div class="label">
-        <span>模拟 Gemini 网页版输入框（验证双图粘贴注入 + 自动提示词写入，不自动发送）</span>
+      <div class="label" style="align-items:center;">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <span>模拟网页输入框（支持双站点切换测试）</span>
+          <div class="tab-group">
+            <button id="modeGeminiBtn" class="tab-btn active" type="button">Gemini (Quill)</button>
+            <button id="modeGptBtn" class="tab-btn" type="button">ChatGPT (ProseMirror)</button>
+          </div>
+        </div>
         <span id="injectBadge" style="color:#6ee7b7;"></span>
       </div>
-      <div class="composer-box" data-npt-composer-box>
+      <form id="composerForm" class="composer-box" data-type="unified-composer" data-npt-composer-box>
         <div class="attachments" id="attachmentStrip"></div>
-        <div class="ql-editor" contenteditable="true" role="textbox" aria-label="输入提示词"></div>
-        <input type="file" id="hiddenFileInput" multiple style="display:none;" />
-      </div>
+        <div id="composerMount"></div>
+        <input type="file" id="hiddenFileInput" accept="image/*" multiple style="display:none;" />
+      </form>
     </div>
   </div>
 
   <script type="module">
     import { ProportionEditorModal } from '../src/ui/editor-modal.js';
-    import { injectIntoGeminiComposer } from '../src/content/gemini-bridge.js';
+    import { getActiveSiteProfile, injectIntoSiteComposer } from '../src/content/gemini-bridge.js';
 
     // Draw a crisp studio white-background side-profile concept car for instant testing
     function generateStudioCarDataUrl() {
@@ -272,46 +308,100 @@
     sampleImg.src = generateStudioCarDataUrl();
 
     const attachmentStrip = document.getElementById('attachmentStrip');
-    const composer = document.querySelector('.ql-editor');
+    const composerMount = document.getElementById('composerMount');
+    const hiddenFileInput = document.getElementById('hiddenFileInput');
     const injectBadge = document.getElementById('injectBadge');
+    const modeGeminiBtn = document.getElementById('modeGeminiBtn');
+    const modeGptBtn = document.getElementById('modeGptBtn');
 
-    function mountFilesToPreview(files) {
+    let currentMockSite = 'gemini';
+
+    function mountFilesToPreview(files, via) {
       for (const f of files) {
+        const blobUrl = URL.createObjectURL(f);
         const card = document.createElement('div');
         card.className = 'file-preview-card';
-        card.setAttribute('data-npt-attachment', 'true');
-        const img = document.createElement('img');
-        img.src = URL.createObjectURL(f);
-        const label = document.createElement('span');
-        label.textContent = `${f.name} (${Math.round(f.size / 1024)} KB)`;
-        card.appendChild(img);
-        card.appendChild(label);
+        if (currentMockSite === 'chatgpt') {
+          // Mimic real ChatGPT DOM: background-image blob div + Remove button (no <img>!)
+          const thumb = document.createElement('div');
+          thumb.className = 'gpt-thumb-bg';
+          thumb.style.backgroundImage = `url("${blobUrl}")`;
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.setAttribute('aria-label', 'Remove file');
+          rmBtn.textContent = '×';
+          rmBtn.style.cssText = 'position:absolute;opacity:0;pointer-events:none;';
+          const label = document.createElement('span');
+          label.textContent = `${f.name} (${Math.round(f.size / 1024)} KB)`;
+          card.appendChild(thumb);
+          card.appendChild(rmBtn);
+          card.appendChild(label);
+        } else {
+          card.setAttribute('data-npt-attachment', 'true');
+          const img = document.createElement('img');
+          img.src = blobUrl;
+          const label = document.createElement('span');
+          label.textContent = `${f.name} (${Math.round(f.size / 1024)} KB)`;
+          card.appendChild(img);
+          card.appendChild(label);
+        }
         attachmentStrip.appendChild(card);
       }
+      injectBadge.textContent = `[${currentMockSite.toUpperCase()}] 已通过 ${via} 注入 ${files.length} 张图`;
     }
 
-    composer.addEventListener('paste', (e) => {
-      const files = Array.from(e.clipboardData?.files || []);
-      if (files.length) {
-        e.preventDefault();
-        mountFilesToPreview(files);
-        injectBadge.textContent = `已通过 paste 注入 ${files.length} 张图`;
+    function renderMockComposer(site) {
+      currentMockSite = site;
+      document.documentElement.dataset.nptSite = site;
+      modeGeminiBtn.classList.toggle('active', site === 'gemini');
+      modeGptBtn.classList.toggle('active', site === 'chatgpt');
+      attachmentStrip.innerHTML = '';
+      injectBadge.textContent = '';
+      composerMount.innerHTML = '';
+
+      const el = document.createElement('div');
+      el.setAttribute('contenteditable', 'true');
+      el.setAttribute('role', 'textbox');
+      if (site === 'chatgpt') {
+        el.id = 'prompt-textarea';
+        el.className = 'ProseMirror';
+        el.setAttribute('aria-label', 'ChatGPT 输入提示词');
+        el.innerHTML = '<p><br></p>';
+      } else {
+        el.className = 'ql-editor';
+        el.setAttribute('aria-label', 'Gemini 输入提示词');
       }
+
+      el.addEventListener('paste', (e) => {
+        const files = Array.from(e.clipboardData?.files || []);
+        if (files.length) {
+          e.preventDefault();
+          mountFilesToPreview(files, 'paste');
+        }
+      });
+
+      el.addEventListener('drop', (e) => {
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (files.length) {
+          e.preventDefault();
+          mountFilesToPreview(files, 'drop');
+        }
+      });
+
+      composerMount.appendChild(el);
+    }
+
+    hiddenFileInput.addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length) mountFilesToPreview(files, 'fileInput');
     });
 
-    composer.addEventListener('drop', (e) => {
-      const files = Array.from(e.dataTransfer?.files || []);
-      if (files.length) {
-        e.preventDefault();
-        mountFilesToPreview(files);
-        injectBadge.textContent = `已通过 drop 注入 ${files.length} 张图`;
-      }
-    });
+    modeGeminiBtn.addEventListener('click', () => renderMockComposer('gemini'));
+    modeGptBtn.addEventListener('click', () => renderMockComposer('chatgpt'));
+    renderMockComposer('gemini');
 
     document.getElementById('clearComposerBtn').addEventListener('click', () => {
-      attachmentStrip.innerHTML = '';
-      composer.textContent = '';
-      injectBadge.textContent = '';
+      renderMockComposer(currentMockSite);
     });
 
     document.getElementById('customUpload').addEventListener('change', (e) => {
@@ -327,10 +417,12 @@
     const cssText = await fetch('../src/ui/editor.css').then((r) => r.text());
 
     document.getElementById('openEditorBtn').addEventListener('click', () => {
+      const profile = getActiveSiteProfile(document);
       const modal = new ProportionEditorModal({
         cssText,
+        platformName: profile.displayName,
         onSubmit: async (payload) => {
-          return await injectIntoGeminiComposer(payload);
+          return await injectIntoSiteComposer({ ...payload, profile });
         },
       });
       modal.mount();
