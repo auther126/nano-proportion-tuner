@@ -1,0 +1,10 @@
+{
+  "name": "nano-proportion-tuner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Gemini 网页版 Nano 产品图极速比例微调扩展（局部拉伸 / 平移补空 / 自由变换）",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
