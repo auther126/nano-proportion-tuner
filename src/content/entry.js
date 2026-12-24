@@ -125,7 +125,7 @@
     }
     mountHoverHost();
     const top = Math.max(8, r.top + 10);
-    const left = Math.min(window.innerWidth - 96, Math.max(8, r.right - 88));
+    const left = Math.min(window.innerWidth - 96, Math.max(8, r.left + 10));
     pillBtn.style.top = `${top}px`;
     pillBtn.style.left = `${left}px`;
     pillBtn.classList.add('visible');
