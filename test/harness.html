@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nano 比例微调 · 离线沙盒验收页</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #13161c;
+      color: #e6ecf5;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 28px 20px 60px;
+      gap: 22px;
+    }
+    .container {
+      width: min(960px, 100%);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .header h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+    }
+    .sub {
+      color: #96a3b8;
+      font-size: 13px;
+      margin-top: 4px;
+    }
+    .card {
+      background: #1b2029;
+      border: 1px solid #2b3343;
+      border-radius: 16px;
+      padding: 18px;
+    }
+    .img-wrap {
+      position: relative;
+      display: inline-block;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #ffffff;
+      border: 1px solid #2c3547;
+      max-width: 100%;
+    }
+    .img-wrap img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+    }
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+    }
+    button {
+      border: none;
+      border-radius: 9px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: #3b7bff;
+      color: #fff;
+    }
+    .btn-secondary {
+      background: #272f3f;
+      color: #dce4f2;
+      border: 1px solid #364156;
+    }
+    .composer-box {
+      background: #13171e;
+      border: 1px solid #313b4e;
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .attachments {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      min-height: 24px;
+    }
+    .file-preview-card {
+      background: #1e2430;
+      border: 1px solid #354157;
+      border-radius: 10px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+    .file-preview-card img {
+      max-height: 110px;
+      max-width: 220px;
+      border-radius: 6px;
+      background: #fff;
+      display: block;
+    }
+    .file-preview-card span {
+      font-size: 11px;
+      color: #9cb0cc;
+    }
+    .ql-editor {
+      min-height: 92px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #191e27;
+      border: 1px solid #2d3648;
+      color: #eff4fc;
+      font-size: 13px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      outline: none;
+    }
+    .ql-editor:focus {
+      border-color: #4f8cff;
+    }
+    .label {
+      font-size: 12px;
+      color: #9aa7bd;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1>Nano 比例微调 · 离线沙盒验收页</h1>
+        <div class="sub">模拟 Gemini 网页版生成图与富文本输入框，直接测试「局部拉伸 / 平移补空 / 自由变换」与自动回填</div>
+      </div>
+      <label class="btn-secondary" style="padding:8px 14px;border-radius:9px;font-size:13px;cursor:pointer;">
+        换一张本地产品图
+        <input id="customUpload" type="file" accept="image/*" style="display:none;" />
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="label">
+        <span>模拟 Nano 生成的产品图（纯白棚拍正侧视图 1000 × 520px）</span>
+        <span>点击下方按钮打开工作台</span>
+      </div>
+      <div class="img-wrap">
+        <img id="sampleProductImg" alt="概念车正侧视图示例" />
+      </div>
+      <div class="toolbar">
+        <button id="openEditorBtn" class="btn-primary" type="button">✦ 打开比例微调工作台</button>
+        <button id="clearComposerBtn" class="btn-secondary" type="button">清空模拟输入框</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">
+        <span>模拟 Gemini 网页版输入框（验证双图粘贴注入 + 自动提示词写入，不自动发送）</span>
+        <span id="injectBadge" style="color:#6ee7b7;"></span>
+      </div>
+      <div class="composer-box" data-npt-composer-box>
+        <div class="attachments" id="attachmentStrip"></div>
+        <div class="ql-editor" contenteditable="true" role="textbox" aria-label="输入提示词"></div>
+        <input type="file" id="hiddenFileInput" multiple style="display:none;" />
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { ProportionEditorModal } from '../src/ui/editor-modal.js';
+    import { injectIntoGeminiComposer } from '../src/content/gemini-bridge.js';
+
+    // Draw a crisp studio white-background side-profile concept car for instant testing
+    function generateStudioCarDataUrl() {
+      const c = document.createElement('canvas');
+      c.width = 1000;
+      c.height = 520;
+      const ctx = c.getContext('2d');
+
+      // Studio white background
+      ctx.fillStyle = '#f8f9fb';
+      ctx.fillRect(0, 0, c.width, c.height);
+
+      // Soft contact shadow
+      const sh = ctx.createRadialGradient(500, 395, 40, 500, 395, 340);
+      sh.addColorStop(0, 'rgba(20, 26, 36, 0.28)');
+      sh.addColorStop(1, 'rgba(20, 26, 36, 0)');
+      ctx.fillStyle = sh;
+      ctx.beginPath();
+      ctx.ellipse(500, 395, 340, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Car body silhouette (intentionally slightly short nose on the left for testing!)
+      const bodyGrad = ctx.createLinearGradient(0, 175, 0, 375);
+      bodyGrad.addColorStop(0, '#5a7396');
+      bodyGrad.addColorStop(0.45, '#2b3e58');
+      bodyGrad.addColorStop(1, '#151e2c');
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath();
+      ctx.moveTo(220, 345);
+      ctx.quadraticCurveTo(212, 290, 240, 268); // Short front nose
+      ctx.lineTo(355, 250);
+      ctx.quadraticCurveTo(440, 175, 575, 178); // Roofline
+      ctx.quadraticCurveTo(700, 182, 785, 248); // Fastback rear
+      ctx.quadraticCurveTo(815, 278, 808, 345);
+      ctx.closePath();
+      ctx.fill();
+
+      // Side window greenhouse
+      ctx.fillStyle = '#0e1520';
+      ctx.beginPath();
+      ctx.moveTo(382, 248);
+      ctx.quadraticCurveTo(455, 192, 572, 194);
+      ctx.quadraticCurveTo(665, 196, 736, 248);
+      ctx.closePath();
+      ctx.fill();
+
+      // Headlight & taillight accents
+      ctx.fillStyle = '#e0f2fe';
+      ctx.fillRect(224, 276, 36, 12);
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(776, 266, 28, 12);
+
+      // Shoulder crease highlight
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(246, 288);
+      ctx.lineTo(785, 272);
+      ctx.stroke();
+
+      // Wheels
+      for (const wx of [332, 692]) {
+        ctx.fillStyle = '#111318';
+        ctx.beginPath();
+        ctx.arc(wx, 348, 54, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#cbd5e1';
+        ctx.beginPath();
+        ctx.arc(wx, 348, 34, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#334155';
+        ctx.beginPath();
+        ctx.arc(wx, 348, 12, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      return c.toDataURL('image/png');
+    }
+
+    const sampleImg = document.getElementById('sampleProductImg');
+    sampleImg.src = generateStudioCarDataUrl();
+
+    const attachmentStrip = document.getElementById('attachmentStrip');
+    const composer = document.querySelector('.ql-editor');
+    const injectBadge = document.getElementById('injectBadge');
+
+    function mountFilesToPreview(files) {
+      for (const f of files) {
+        const card = document.createElement('div');
+        card.className = 'file-preview-card';
+        card.setAttribute('data-npt-attachment', 'true');
+        const img = document.createElement('img');
+        img.src = URL.createObjectURL(f);
+        const label = document.createElement('span');
+        label.textContent = `${f.name} (${Math.round(f.size / 1024)} KB)`;
+        card.appendChild(img);
+        card.appendChild(label);
+        attachmentStrip.appendChild(card);
+      }
+    }
+
+    composer.addEventListener('paste', (e) => {
+      const files = Array.from(e.clipboardData?.files || []);
+      if (files.length) {
+        e.preventDefault();
+        mountFilesToPreview(files);
+        injectBadge.textContent = `已通过 paste 注入 ${files.length} 张图`;
+      }
+    });
+
+    composer.addEventListener('drop', (e) => {
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length) {
+        e.preventDefault();
+        mountFilesToPreview(files);
+        injectBadge.textContent = `已通过 drop 注入 ${files.length} 张图`;
+      }
+    });
+
+    document.getElementById('clearComposerBtn').addEventListener('click', () => {
+      attachmentStrip.innerHTML = '';
+      composer.textContent = '';
+      injectBadge.textContent = '';
+    });
+
+    document.getElementById('customUpload').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        sampleImg.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    const cssText = await fetch('../src/ui/editor.css').then((r) => r.text());
+
+    document.getElementById('openEditorBtn').addEventListener('click', () => {
+      const modal = new ProportionEditorModal({
+        cssText,
+        onSubmit: async (payload) => {
+          return await injectIntoGeminiComposer(payload);
+        },
+      });
+      modal.mount();
+      modal.loadFromSrc(sampleImg.src);
+    });
+  </script>
+</body>
+</html>
